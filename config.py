@@ -245,6 +245,27 @@ PERMISSION_LABELS = {
     "view_creator_monetization_analytics": "Аналитика монетизации",
 }
 
+# ---------- Каналы ----------
+CHANNEL_THREAD_CHECK_MAX = 400       # сколько веток максимум проверять через Discord за один снимок
+CHANNEL_THREAD_RECHECK_HOURS = 24    # ветку, которой нет в кэше, перепроверяем не чаще этого срока
+CHANNEL_GONE_MARK = " (удалён)"      # пометка у канала, которого больше нет в Discord
+
+CHANNEL_KIND_LABELS = {
+    "text": "Текстовый",
+    "news": "Новостной",
+    "voice": "Голосовой",
+    "stage": "Трибуна",
+    "forum": "Форум",
+    "media": "Медиа",
+    "category": "Категория",
+    "thread_public": "Публичная ветка",
+    "thread_private": "Приватная ветка",
+    "thread_news": "Ветка новостей",
+    "thread": "Ветка",
+    "other": "Другой",
+    "unknown": "Неизвестно",
+}
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("statbot")
 
@@ -489,10 +510,6 @@ def collection_dir(start: Optional[date], end: Optional[date],
     return os.path.abspath(path)
 
 # Ручной фильтр спама по часам. Ключ — ID сервера, значение — список правил.
-# Правило: (эмодзи, "дд.мм.гггг", час_начала, час_конца)
-#   • эмодзи: ID кастомного эмодзи (число) ИЛИ обычный Unicode-символ строкой, например "💀"
-#   • даты и часы — по времени TIMEZONE; час_начала включительно, час_конца НЕ включительно
-#     (14, 16) = с 14:00 до 15:59; допустимо 0..24
 SPAM_FILTER = {
     1548361478103638068: [
         # (123456789012345678, "05.10.2026", 14, 16),

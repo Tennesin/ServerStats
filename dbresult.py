@@ -5,10 +5,13 @@ from datetime import date, datetime, timedelta
 from itertools import groupby
 from types import SimpleNamespace
 
-from config import AUDIT_ENABLED, AUDIT_RETENTION_DAYS, AUDIT_SKIP_ACTIONS, TZ
+from config import (
+    AUDIT_ENABLED, AUDIT_RETENTION_DAYS, AUDIT_SKIP_ACTIONS, CHANNEL_GONE_MARK, TZ
+)
 from db import get_meta, new_connection
 from rules import is_spam_dh
-from scanner import AdminEvent, ScanResult, ScanState, _reaction_finish
+from scanner import AdminEvent, ScanResult, ScanState, _reaction_finish, info_from_fields
+from snapshots import CHANNEL_COLS
 
 def build_result(gid: int, params, state: ScanState, rules, ident, spam_rules) -> ScanResult:
     db = new_connection()
@@ -169,8 +172,13 @@ def _build(db, gid, params, state, rules, ident, spam_rules) -> ScanResult:
             main.usernames[c] = uname or ""
             main.avatars[c] = avatar or ""
     chan_rows = db.execute("SELECT channel_id, label FROM channels WHERE guild_id=?", (gid,)).fetchall()
+    main.channels_info = _load_channels(db, gid, excluded, info)
+    gone = {cid for cid, c in main.channels_info.items() if not c.present}
     for cid, label in chan_rows:
-        main.channel_names[cid] = label
+        main.channel_names[cid] = label + CHANNEL_GONE_MARK if cid in gone else label
+    if gone:
+        state.notes.append(f"Каналов и веток, которых уже нет в Discord: {len(gone)}. "
+                           "В отчёте они помечены «удалён», их сообщения учтены.")
     if not state.total_channels:                           # режим без синхронизации
         state.total_channels = state.channels_done = sum(1 for cid, _l in chan_rows if cid not in excluded)
 
@@ -190,6 +198,42 @@ def _build(db, gid, params, state, rules, ident, spam_rules) -> ScanResult:
 
     _load_audit(db, gid, params, main, ident, user_id, info, state, to_day)
     return main
+
+def _load_channels(db, gid, excluded, info) -> dict:
+    """channel_id -> ChannelInfo: снимок каналов + каналы, известные боту только по сообщениям."""
+    cols = ", ".join(CHANNEL_COLS)
+    snap = {}
+    for row in db.execute(f"SELECT {cols} FROM channel_snapshot WHERE guild_id=?", (gid,)):
+        f = dict(zip(CHANNEL_COLS, row))
+        snap[f["channel_id"]] = f
+    base = {r[0]: r for r in db.execute(
+        "SELECT channel_id, parent_id, name, label FROM channels WHERE guild_id=?", (gid,))}
+
+    ids = set(snap) | set(base)
+    names = {cid: ((snap.get(cid) or {}).get("name") or (base[cid][2] if cid in base else str(cid)))
+             for cid in ids}
+    out = {}
+    for cid in ids:
+        f = snap.get(cid)
+        has = f is not None
+        if f is None:                                          # снимка нет: только то, что знает таблица channels
+            b = base[cid]
+            f = {"guild_id": gid, "channel_id": cid, "parent_id": b[1],
+                 "kind": "thread" if b[1] else "unknown", "name": b[2], "overwrites": "[]", "present": 1,
+                 "created_ts": ((cid >> 22) + 1420070400000) // 1000}
+        parent_name = names.get(f.get("parent_id")) or ""
+        if cid in base:
+            label = base[cid][3]
+        elif parent_name:
+            label = f"#{parent_name} › {f.get('name') or cid}"
+        else:
+            label = f"#{f.get('name') or cid}"
+        owner_name = ""
+        if f.get("owner_id"):
+            v = info.get(f["owner_id"])
+            owner_name = (v[0] if v and v[0] else str(f["owner_id"]))
+        out[cid] = info_from_fields(f, label, parent_name, owner_name, cid in excluded, has)
+    return out
 
 def _load_reactions(db, gid, lo, hi, params, main, route, ident, bots, spam_rules, state):
     full = params.reactions == "full"

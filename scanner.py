@@ -1,5 +1,6 @@
 """Сбор данных из Discord: поиск каналов, правила исключений, синхронизация с базой и чтение истории."""
 import asyncio
+import json
 import time
 from collections import defaultdict
 from contextlib import suppress
@@ -7,7 +8,6 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from typing import Optional
-
 import discord
 
 from config import (
@@ -22,7 +22,7 @@ from rules import (
     ExcludeRules, IdentityRules, NO_IDENTITY, build_identity, build_rules, build_spam_rules,
     is_spam, looks_like_id, norm_name,
 )
-from snapshots import save_snapshots
+from snapshots import channel_fields, save_snapshots
 
 # Считаем только обычные сообщения и ответы; системные и сообщения ботов не учитываются.
 COUNTED_TYPES = {discord.MessageType.default, discord.MessageType.reply}
@@ -111,6 +111,85 @@ class RolesInfo:
     partial: bool = False                         # список участников мог загрузиться не полностью
 
 @dataclass
+class ChannelOverwrite:
+    id: int
+    kind: str                      # "role" / "member"
+    name: str
+    allow: list = field(default_factory=list)    # коды прав, явно разрешённых в канале
+    deny: list = field(default_factory=list)     # коды прав, явно запрещённых в канале
+
+@dataclass
+class ChannelInfo:
+    id: int
+    name: str
+    label: str                     # подпись как в отчётах («#канал» или «#канал › ветка»)
+    kind: str = "unknown"          # text / voice / forum / category / thread_public ...
+    parent_id: Optional[int] = None
+    parent_name: str = ""
+    category_id: Optional[int] = None
+    category_name: str = ""
+    position: int = 0
+    topic: str = ""
+    nsfw: bool = False
+    slowmode: int = 0
+    bitrate: int = 0
+    user_limit: int = 0
+    created: Optional[datetime] = None
+    synced: Optional[bool] = None  # права синхронизированы с категорией (None — неприменимо)
+    archived: bool = False
+    locked: bool = False
+    auto_archive: int = 0          # минуты
+    owner_name: str = ""
+    overwrites: list = field(default_factory=list)   # список ChannelOverwrite
+    present: bool = True           # False — канала уже нет в Discord
+    gone: Optional[datetime] = None    # когда бот заметил удаление (приблизительно)
+    excluded: bool = False         # исключён из статистики правилами
+    has_snapshot: bool = True      # False — снимка канала ещё нет (нужен -sync)
+
+def info_from_fields(f: dict, label: str, parent_name: str = "", owner_name: str = "",
+                     excluded: bool = False, has_snapshot: bool = True) -> ChannelInfo:
+    """ChannelInfo из словаря полей (ключи как в snapshots.CHANNEL_COLS)."""
+    def ts(v):
+        return datetime.fromtimestamp(int(v), TZ) if v else None
+
+    try:
+        raw = json.loads(f.get("overwrites") or "[]")
+    except ValueError:
+        raw = []
+    ows = [ChannelOverwrite(int(o.get("id", 0)), str(o.get("kind", "role")), str(o.get("name", "")),
+                            list(o.get("allow") or []), list(o.get("deny") or [])) for o in raw]
+    synced, present = f.get("synced"), f.get("present")
+    return ChannelInfo(
+        id=int(f["channel_id"]), name=str(f.get("name") or ""), label=label,
+        kind=f.get("kind") or "unknown", parent_id=f.get("parent_id"), parent_name=parent_name,
+        category_id=f.get("category_id"), category_name=f.get("category_name") or "",
+        position=int(f.get("position") or 0), topic=f.get("topic") or "",
+        nsfw=bool(f.get("nsfw")), slowmode=int(f.get("slowmode") or 0),
+        bitrate=int(f.get("bitrate") or 0), user_limit=int(f.get("user_limit") or 0),
+        created=ts(f.get("created_ts")), synced=None if synced is None else bool(synced),
+        archived=bool(f.get("archived")), locked=bool(f.get("locked")),
+        auto_archive=int(f.get("auto_archive") or 0), owner_name=owner_name, overwrites=ows,
+        present=True if present is None else bool(present), gone=ts(f.get("gone_ts")),
+        excluded=excluded, has_snapshot=has_snapshot)
+
+def live_channels_info(guild: discord.Guild, rules: ExcludeRules) -> dict:
+    """Режим --live: сведения о каналах прямо из Discord (все каналы по определению существуют)."""
+    out: dict = {}
+    excl = {c.id for c in guild.channels if rules.matches(c)}
+    for ch in [*guild.channels, *guild.threads]:
+        th = isinstance(ch, discord.Thread)
+        owner = ""
+        if th and ch.owner_id:
+            m = guild.get_member(ch.owner_id)
+            owner = m.display_name if m else str(ch.owner_id)
+        label = chan_label(ch) if not isinstance(ch, discord.CategoryChannel) else ch.name
+        out[ch.id] = info_from_fields(
+            channel_fields(guild.id, ch, 0), label,
+            parent_name=(ch.parent.name if th and ch.parent else ""), owner_name=owner,
+            excluded=(ch.id in excl) or (th and ch.parent_id in excl))
+    return out
+
+@dataclass
 class AdminEvent:
     day: date
     kind: str                  # "admin_grant" / "admin_revoke" / "owner_transfer"
@@ -172,6 +251,8 @@ class ScanResult:
     presence_servers: dict = field(default_factory=dict)                  # сервер -> set uid (только в сумме)
     roles: Optional["RolesInfo"] = None                                   # роли, права, боты сервера
     roles_servers: dict = field(default_factory=dict)                     # сервер -> RolesInfo (только в сумме)
+    channels_info: dict = field(default_factory=dict)                     # channel_id -> ChannelInfo
+    channels_servers: dict = field(default_factory=dict)                  # сервер -> {channel_id: ChannelInfo} (только в сумме)
 
     @property
     def total(self) -> int:
@@ -1263,6 +1344,7 @@ async def scan_guild_live(guild: discord.Guild, params: ScanParams, bot_user_id:
     result.staff = staff
     result.present = await collect_presence(guild, state, ident)
     result.roles = await collect_roles(guild, state, ident)
+    result.channels_info = live_channels_info(guild, rules)
     return result
 
 async def scan_guild(guild: discord.Guild, params: ScanParams, bot_user_id: int,
@@ -1426,6 +1508,8 @@ def merge_results(results):
             merged.presence_servers[server] = set(r.present)
         if r.roles is not None:
             merged.roles_servers[server] = r.roles
+        if r.channels_info:
+            merged.channels_servers[server] = r.channels_info
         if have_prev:
             _merge_into(merged.prev, r.prev, None)
         total.total_channels += s.total_channels

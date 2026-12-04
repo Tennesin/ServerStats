@@ -164,6 +164,34 @@ CREATE TABLE IF NOT EXISTS role_snapshot (
     is_default  INTEGER NOT NULL DEFAULT 0,     -- 1 для @everyone
     PRIMARY KEY (guild_id, role_id)
 );
+
+-- Снимок каналов сервера: пишется при -sync и -stats. present=0 — канала уже нет в Discord.
+CREATE TABLE IF NOT EXISTS channel_snapshot (
+    guild_id      INTEGER NOT NULL,
+    channel_id    INTEGER NOT NULL,
+    parent_id     INTEGER,                    -- для веток: родительский канал
+    kind          TEXT,
+    name          TEXT,
+    category_id   INTEGER,
+    category_name TEXT,
+    position      INTEGER,
+    topic         TEXT,
+    nsfw          INTEGER,
+    slowmode      INTEGER,
+    bitrate       INTEGER,
+    user_limit    INTEGER,
+    created_ts    INTEGER,
+    synced        INTEGER,                    -- права синхронизированы с категорией (NULL — неприменимо)
+    archived      INTEGER,
+    locked        INTEGER,
+    auto_archive  INTEGER,                    -- минуты
+    owner_id      INTEGER,                    -- автор ветки
+    overwrites    TEXT NOT NULL DEFAULT '[]', -- JSON: явные права ролей и участников в канале
+    present       INTEGER NOT NULL DEFAULT 1,
+    gone_ts       INTEGER,                    -- когда бот заметил, что канала нет (приблизительно)
+    seen_ts       INTEGER,                    -- когда запись последний раз подтверждена
+    PRIMARY KEY (guild_id, channel_id)
+);
 """
 
 _con = None

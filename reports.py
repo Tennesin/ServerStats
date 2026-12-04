@@ -7,8 +7,9 @@ from datetime import date, datetime, timedelta
 import xlsxwriter
 
 from config import (
-    AUDIT_LABELS, AUDIT_RETENTION_DAYS, DATE_FMT, MAX_LIST_ROWS, MAX_MATRIX_COLS, NAME_WIDTH,
-    PERMISSION_LABELS, REACTION_LABELS, SORT_LABELS, TZ, TZ_NAME, clean, fit_name, fmt_list, fmt_num,
+    AUDIT_LABELS, AUDIT_RETENTION_DAYS, CHANNEL_GONE_MARK, CHANNEL_KIND_LABELS, DATE_FMT, MAX_LIST_ROWS,
+    MAX_MATRIX_COLS, NAME_WIDTH, PERMISSION_LABELS, REACTION_LABELS, SORT_LABELS, TZ, TZ_NAME, clean,
+    fit_name, fmt_list, fmt_num,
 )
 from scanner import ScanParams, ScanResult, ScanState, chan_label
 
@@ -743,6 +744,206 @@ def sheet_role_perms(wb, F, result: ScanResult, guild_name: str):
                         F["note"])
         row += 3
 
+# ---------- Каналы ----------
+
+def channels_blocks(result: ScanResult, guild_name: str) -> list:
+    """[(название сервера, {id: ChannelInfo})] — один блок для сервера или по блоку на каждый в сумме."""
+    if result.channels_servers:
+        return list(result.channels_servers.items())
+    return [(guild_name, result.channels_info)] if result.channels_info else []
+
+def _chan_sort_key(ch, by_id: dict) -> tuple:
+    """Порядок как в Discord: без категории, затем категории с их каналами; ветки сразу под родителем."""
+    if ch.parent_id:
+        p = by_id.get(ch.parent_id)
+        base = (_chan_sort_key(p, by_id) if (p is not None and not p.parent_id)
+                else (10 ** 6, 0, 2, 0, 0, ch.parent_id))
+        return base + (1, ch.created.timestamp() if ch.created else 0, ch.id)
+    if ch.kind == "category":
+        return (ch.position, ch.id, 0, 0, 0, ch.id)
+    cat = by_id.get(ch.category_id) if ch.category_id else None
+    voice = 1 if ch.kind in ("voice", "stage") else 0
+    return (cat.position if cat else -1, ch.category_id or 0, 1, voice, ch.position, ch.id)
+
+def _perm_list(codes: list) -> str:
+    return ", ".join(PERMISSION_LABELS.get(c, c) for c in codes) or "—"
+
+def _ow_who(o) -> str:
+    return ("Роль " if o.kind == "role" else "Участник ") + o.name
+
+def _ow_text(ch) -> str:
+    """Явные права ролей и участников в канале одним текстом (по строке на роль / участника)."""
+    if not ch.has_snapshot:
+        return "нет данных (выполните -sync)"
+    if ch.parent_id:
+        return "— (ветка: права берутся от родительского канала)"
+    if not ch.overwrites:
+        return "—"
+    lines = []
+    for o in sorted(ch.overwrites, key=lambda x: (x.kind != "role", x.name.casefold())):
+        parts = []
+        if o.allow:
+            parts.append("разрешено: " + _perm_list(o.allow))
+        if o.deny:
+            parts.append("запрещено: " + _perm_list(o.deny))
+        lines.append(f"{_ow_who(o)} — " + ("; ".join(parts) if parts else "без явных изменений"))
+    return "\n".join(lines)
+
+def _chan_state(ch) -> str:
+    if not ch.has_snapshot:
+        return "Нет данных снимка (выполните -sync)"
+    if ch.present:
+        return "Есть"
+    return "Удалён" + (f" (замечено ≈ {ch.gone:%d.%m.%Y})" if ch.gone else "")
+
+def _chan_features(ch) -> str:
+    bits = []
+    if ch.nsfw:
+        bits.append("возрастное ограничение 18+")
+    if ch.slowmode:
+        bits.append(f"медленный режим {ch.slowmode} с")
+    if ch.kind in ("voice", "stage"):
+        if ch.bitrate:
+            bits.append(f"битрейт {ch.bitrate // 1000} кбит/с")
+        if ch.user_limit:
+            bits.append(f"лимит {ch.user_limit} чел.")
+    if ch.synced is True:
+        bits.append("права синхронизированы с категорией")
+    elif ch.synced is False:
+        bits.append("права отличаются от категории")
+    if ch.parent_id:
+        if ch.archived:
+            bits.append("архивирована")
+        if ch.locked:
+            bits.append("закрыта")
+        if ch.auto_archive:
+            bits.append(f"автоархив через {ch.auto_archive / 60:g} ч")
+        if ch.owner_name:
+            bits.append(f"автор: {ch.owner_name}")
+    if ch.excluded:
+        bits.append("исключён из статистики правилами")
+    return "\n".join(bits) or "—"
+
+def sheet_channels(wb, F, result: ScanResult, guild_name: str):
+    """Лист «Каналы»: все известные боту каналы, категории и ветки со всеми сведениями и явными правами."""
+    ws = wb.add_worksheet("Каналы")
+    heads = ["Канал", "Тип", "Состояние", "Категория / родитель", "ID", "Создан", "Сообщений за период",
+             "Авторов", "Тема", "Особенности", "Права ролей и участников в канале (явные)"]
+    for c, w in enumerate([38, 18, 26, 28, 21, 17, 12, 10, 40, 40, 80]):
+        ws.set_column(c, c, w)
+    blocks = channels_blocks(result, guild_name)
+    if not blocks:
+        ws.write_string(0, 0, "Данные о каналах не собраны.")
+        return
+
+    base = {"border": 1, "border_color": "#D9D9D9", "valign": "top"}
+    red = {"font_color": "#9C0006", "bg_color": "#FFEFEF"}
+    wrap = wb.add_format({**base, "text_wrap": True})
+    wrap_gone = wb.add_format({**base, "text_wrap": True, **red})
+    num = wb.add_format({**base, "num_format": "#,##0"})
+    num_gone = wb.add_format({**base, "num_format": "#,##0", **red})
+
+    tot: dict = defaultdict(int)
+    auth: dict = defaultdict(set)
+    for (uid, cid), n in result.user_channel.items():
+        tot[cid] += n
+        auth[cid].add(uid)
+
+    row = 0
+    for srv, chans in blocks:
+        gone_n = sum(1 for c in chans.values() if not c.present)
+        ws.merge_range(row, 0, row, len(heads) - 1, f"Сервер: {srv}", F["section"])
+        row += 1
+        ws.write_string(row, 0, f"Каналов, категорий и веток: {len(chans)}; "
+                                f"из них удалено из Discord: {gone_n}", F["note"])
+        row += 1
+        for c, h in enumerate(heads):
+            ws.write_string(row, c, h, F["head"])
+        ws.set_row(row, 34)
+        row += 1
+        for ch in sorted(chans.values(), key=lambda x: _chan_sort_key(x, chans)):
+            tf, nf = (wrap_gone, num_gone) if not ch.present else (wrap, num)
+            name = ch.name if ch.kind == "category" else ch.label
+            if ch.has_snapshot and not ch.present:
+                name += CHANNEL_GONE_MARK
+            where = (f"ветка канала «{ch.parent_name}»" if ch.parent_id and ch.parent_name
+                     else ch.category_name or "—")
+            ws.write_string(row, 0, clean(name), tf)
+            ws.write_string(row, 1, CHANNEL_KIND_LABELS.get(ch.kind, ch.kind), tf)
+            ws.write_string(row, 2, _chan_state(ch), tf)
+            ws.write_string(row, 3, clean(where), tf)
+            ws.write_string(row, 4, str(ch.id), tf)
+            ws.write_string(row, 5, f"{ch.created:%d.%m.%Y %H:%M}" if ch.created else "—", tf)
+            if ch.kind == "category":
+                ws.write_string(row, 6, "—", tf)
+                ws.write_string(row, 7, "—", tf)
+            else:
+                ws.write_number(row, 6, tot.get(ch.id, 0), nf)
+                ws.write_number(row, 7, len(auth.get(ch.id, ())), nf)
+            ws.write_string(row, 8, clean(ch.topic) or "—", tf)
+            ws.write_string(row, 9, clean(_chan_features(ch)), tf)
+            ws.write_string(row, 10, clean(_ow_text(ch)), tf)
+            row += 1
+        row += 1
+        for line in (
+            "Красным выделены каналы и ветки, которых уже нет в Discord (по последнему снимку; дата — когда бот "
+            "это заметил, она приблизительная). Их сообщения в статистику входят.",
+            "Показаны только права, явно заданные внутри канала. Итоговые права человека зависят ещё от прав "
+            "ролей сервера (лист «Права ролей») и от прав категории.",
+            "Сообщения и авторы — за выбранный период. Время создания — по ID канала (часовой пояс "
+            f"{TZ_NAME}).",
+        ):
+            ws.write_string(row, 0, line, F["note"])
+            row += 1
+        row += 2
+
+def sheet_channel_perms(wb, F, result: ScanResult, guild_name: str):
+    """Лист «Права каналов»: плоский список «канал -> роль / участник -> разрешено / запрещено» (для фильтра)."""
+    ws = wb.add_worksheet("Права каналов")
+    heads = ["Канал", "Тип канала", "Состояние", "Кому", "Роль / участник", "Разрешено", "Запрещено"]
+    for c, w in enumerate([38, 18, 24, 12, 28, 70, 70]):
+        ws.set_column(c, c, w)
+    blocks = channels_blocks(result, guild_name)
+    if not blocks:
+        ws.write_string(0, 0, "Данные о каналах не собраны.")
+        return
+
+    base = {"border": 1, "border_color": "#D9D9D9", "valign": "top"}
+    red = {"font_color": "#9C0006", "bg_color": "#FFEFEF"}
+    wrap = wb.add_format({**base, "text_wrap": True})
+    wrap_gone = wb.add_format({**base, "text_wrap": True, **red})
+
+    row = 0
+    for srv, chans in blocks:
+        ws.merge_range(row, 0, row, len(heads) - 1, f"Сервер: {srv}", F["section"])
+        row += 1
+        for c, h in enumerate(heads):
+            ws.write_string(row, c, h, F["head"])
+        ws.set_row(row, 24)
+        row += 1
+        start = row
+        for ch in sorted(chans.values(), key=lambda x: _chan_sort_key(x, chans)):
+            if ch.parent_id or not ch.overwrites:
+                continue
+            tf = wrap if ch.present else wrap_gone
+            name = ch.name if ch.kind == "category" else ch.label
+            if not ch.present:
+                name += CHANNEL_GONE_MARK
+            for o in sorted(ch.overwrites, key=lambda x: (x.kind != "role", x.name.casefold())):
+                ws.write_string(row, 0, clean(name), tf)
+                ws.write_string(row, 1, CHANNEL_KIND_LABELS.get(ch.kind, ch.kind), tf)
+                ws.write_string(row, 2, _chan_state(ch), tf)
+                ws.write_string(row, 3, "Роль" if o.kind == "role" else "Участник", tf)
+                ws.write_string(row, 4, clean(o.name), tf)
+                ws.write_string(row, 5, clean(_perm_list(o.allow)), tf)
+                ws.write_string(row, 6, clean(_perm_list(o.deny)), tf)
+                row += 1
+        if row == start:
+            ws.write_string(row, 0, "Явных прав в каналах не найдено (или снимок каналов ещё не сохранён: "
+                                    "выполните -sync).", F["note"])
+            row += 1
+        row += 2
+
 def sheet_audit(wb, F, agg: Agg, result: ScanResult, params: ScanParams, name_w):
     """Лист «Аудит»: сводка по журналу аудита (действия администрации)."""
     ws = wb.add_worksheet("Аудит")
@@ -947,6 +1148,8 @@ def build_xlsx(guild_name: str, params: ScanParams, state: ScanState, result: Sc
     sheet_staff(wb, F, agg, result, guild_name, name_w)
     sheet_roles(wb, F, result, guild_name)
     sheet_role_perms(wb, F, result, guild_name)
+    sheet_channels(wb, F, result, guild_name)
+    sheet_channel_perms(wb, F, result, guild_name)
     if result.audit_mode != "off":
         sheet_audit(wb, F, agg, result, params, name_w)
     sheet_info(wb, F, guild_name, params, state, matrix_note, truncated, agg.merged)
