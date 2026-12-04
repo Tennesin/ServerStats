@@ -1,7 +1,7 @@
 """Настройки автономного анализатора: подписи, СЗП, отбор для индивидуальных отчётов."""
 import os
 import botroot
-from config import AUDIT_RETENTION_DAYS
+from config import AUDIT_RETENTION_DAYS, CHANNEL_GONE_MARK
 
 # ---------- Куда сохранять отчёты анализатора ----------
 ANALYSIS_DIR = os.environ.get("ANALYSIS_DIR") or r"d:\Суетологи\analyze"

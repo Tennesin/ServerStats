@@ -13,6 +13,7 @@ import re
 import traceback
 import pandas as pd
 from pathlib import Path
+from urllib.parse import quote
 
 import settings as S
 from loader import Dataset, LoaderError, load_db
@@ -49,6 +50,9 @@ def describe(ds: Dataset):
     roles = "есть" if ds.has_roles else "нет"
     audit = f"{ds.audit_total} зап." if ds.has_audit else "нет"
     print(f"  Присутствие:     {presence}  |  роли: {roles}  |  журнал аудита: {audit}")
+    if ds.gone_messages:
+        print(f"  Удалённые каналы: {ds.gone_with_msgs} шт., сообщений в них за период: {ds.gone_messages}"
+              + (" (исключены из этого набора)" if ds.skip_deleted else ""))
     if ds.warnings:
         print("  Предупреждения:")
         for w in ds.warnings:
@@ -87,8 +91,19 @@ def report_folder_name(ds: Dataset, used: set) -> str:
     used.add(name.casefold())
     return name
 
-def make_reports(ds: Dataset, out_dir: Path, args):
-    """Строит HTML (серверный + индивидуальные). Возвращает (папка, данные для сводного xlsx)."""
+NODEL_DIR = "no_deleted"            # подпапка набора отчётов «без удалённых каналов»
+
+def _avatar(args, url: str):
+    """Аватарка с кэшем: оба набора отчётов не качают одну и ту же картинку дважды."""
+    if args.no_avatars:
+        return None
+    cache = vars(args).setdefault("avatar_cache", {})
+    if url not in cache:
+        cache[url] = fetch_avatar(url)
+    return cache[url]
+
+def prepare_reports(ds: Dataset, args) -> dict:
+    """Все расчёты набора (без записи файлов): метрики, СЗП, кому нужен личный отчёт и как он называется."""
     sm = server_metrics(ds)
     um = user_metrics(ds)
     if len(um):
@@ -99,33 +114,75 @@ def make_reports(ds: Dataset, out_dir: Path, args):
     rx = reaction_server_metrics(ds, um, sm)
     sk = compute_szp(ds, um, args.top_n, args.min_szp) if len(um) else pd.DataFrame()
 
-    used_folders = vars(args).setdefault("used_folders", set())   # общий набор на весь запуск
+    chosen, fnames = [], {}
+    if len(sk):
+        chosen = list(sk[sk["selected"]].head(args.max_individual).index)
+        used = set()
+        for uid in chosen:
+            fnames[uid] = user_filename(um.loc[uid], uid, used)
+    return {"ds": ds, "sm": sm, "um": um, "sk": sk, "em": em, "rx": rx, "chosen": chosen, "fnames": fnames}
+
+def _toggle(tg, kind: str, uid=None):
+    """Параметры галочки «С учётом удалённых каналов» для страницы: куда перейти при переключении."""
+    if tg is None:
+        return None
+    root = tg["other_root"]                    # путь от корня этого набора до корня другого
+    if kind == "user":
+        fname = tg["other_files"].get(uid)
+        url = ("../" + root + "users/" + quote(fname)) if fname else ("../" + root + "report.html")
+    else:
+        url = root + "report.html"
+    return {"checked": tg["checked"], "url": url}
+
+def write_reports(ctx: dict, folder: Path, args, tg) -> None:
+    """Пишет HTML набора в папку folder."""
+    ds, sm, um, sk, em, rx = ctx["ds"], ctx["sm"], ctx["um"], ctx["sk"], ctx["em"], ctx["rx"]
     imgs = vars(args).setdefault("emoji_images", EmojiImages(enabled=not args.no_avatars))
-    folder = out_dir / report_folder_name(ds, used_folders)
     (folder / "users").mkdir(parents=True, exist_ok=True)
 
     linked = {}
     if len(sk):
         days = calendar_days(ds)
-        chosen = sk[sk["selected"]].head(args.max_individual).index
-        used = set()
-        for uid in chosen:
-            fname = user_filename(um.loc[uid], uid, used)
-            avatar = None if args.no_avatars else fetch_avatar(str(um.loc[uid, "avatar"]))
+        for uid in ctx["chosen"]:
+            fname = ctx["fnames"][uid]
+            avatar = _avatar(args, str(um.loc[uid, "avatar"]))
             # В конце личного отчёта: эмодзи, реакции, затем журнал аудита (только у тех, у кого он есть)
             user_extra = (build_user_emoji_html(ds, uid, um, em, imgs)
                           + build_user_reactions_html(ds, uid, um, rx, imgs)
                           + build_user_audit_html(ds, uid, sk))
             status = build_user_status_html(ds, uid, um)
-            html_text = build_user_html(ds, uid, um, sk, days, avatar, user_extra, status)
+            html_text = build_user_html(ds, uid, um, sk, days, avatar, user_extra, status,
+                                        _toggle(tg, "user", uid))
             (folder / "users" / fname).write_text(html_text, encoding="utf-8")
             linked[uid] = fname
     server_emoji = (build_server_emoji_html(ds, em, um, linked, imgs)
                     + build_server_reactions_html(ds, rx, um, linked, imgs))
     server_admin = build_server_audit_html(ds, linked) + build_server_roles_html(ds)
     (folder / "report.html").write_text(
-        build_server_html(ds, sm, um, sk, linked, server_emoji, server_admin), encoding="utf-8")
-    return folder, {"ds": ds, "sm": sm, "um": um, "sk": sk, "em": em, "rx": rx}
+        build_server_html(ds, sm, um, sk, linked, server_emoji, server_admin, _toggle(tg, "server")),
+        encoding="utf-8")
+
+def make_reports(ds: Dataset, live_ds, out_dir: Path, args):
+    """Строит HTML (серверный + индивидуальные)."""
+    ctx = prepare_reports(ds, args)
+    ctx_live = prepare_reports(live_ds, args) if live_ds is not None else None
+
+    used_folders = vars(args).setdefault("used_folders", set())   # общий набор на весь запуск
+    folder = out_dir / report_folder_name(ds, used_folders)
+
+    tg = tg_live = None
+    if ctx_live is not None:
+        tg = {"checked": True, "other_root": NODEL_DIR + "/", "other_files": ctx_live["fnames"]}
+        tg_live = {"checked": False, "other_root": "../", "other_files": ctx["fnames"]}
+
+    write_reports(ctx, folder, args, tg)
+    if ctx_live is not None:
+        write_reports(ctx_live, folder / NODEL_DIR, args, tg_live)
+
+    def item(c):
+        return {"ds": c["ds"], "sm": c["sm"], "um": c["um"], "sk": c["sk"], "em": c["em"], "rx": c["rx"]}
+
+    return folder, item(ctx), (item(ctx_live) if ctx_live is not None else None)
 
 def default_out_dir(start, end, key: str) -> Path:
     """Папка отчётов по умолчанию: analyze/ГГГГ-ММ/<период> или analyze/09_alldays/<период> для всей истории."""
@@ -135,7 +192,7 @@ def default_out_dir(start, end, key: str) -> Path:
     return Path(S.ANALYSIS_DIR) / ref.strftime("%Y-%m") / period_folder_name(start, end)
 
 def _from_db(args):
-    """Основной режим: чтение из stats.db. Возвращает (список Dataset, папка вывода по умолчанию)."""
+    """Основной режим: чтение из stats.db."""
     period = args.period
     if args.last:
         if period:
@@ -155,7 +212,11 @@ def _from_db(args):
     except ValueError as ex:
         raise LoaderError(str(ex))
     loaded, _folder = load_db(args.db, ids, period, args.start, args.end, args.compare, args.reactions)
-    return loaded, default_out_dir(s, e, key)
+    live = []
+    if any(ds.gone_messages for ds in loaded):          # есть что исключать: читаем второй раз
+        live, _folder = load_db(args.db, ids, period, args.start, args.end, args.compare, args.reactions,
+                                skip_deleted=True)
+    return loaded, live, default_out_dir(s, e, key)
 
 def _pct(x) -> str:
     return "—" if x is None or x != x else f"{x * 100:.1f}%"
@@ -263,7 +324,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        loaded, default_out = _from_db(args)
+        loaded, live_loaded, default_out = _from_db(args)
     except LoaderError as e:
         print(f"Ошибка: {e}")
         return 1
@@ -271,16 +332,21 @@ def main() -> int:
         return 1
 
     out_dir = Path(args.out).expanduser() if args.out else default_out
-    results = []
+    live_map = {(d.guild_id, d.is_merged): d for d in live_loaded}
+    results, results_live = [], []
     for ds in loaded:
         describe(ds)
         show_metrics(ds, args.top)
         if args.no_reports:
             continue
         try:
-            folder, item = make_reports(ds, out_dir, args)
+            live_ds = live_map.get((ds.guild_id, ds.is_merged)) if ds.gone_messages else None
+            folder, item, item_live = make_reports(ds, live_ds, out_dir, args)
             results.append(item)
             print(f"\n  HTML-отчёт: {folder / 'report.html'}")
+            if item_live is not None:
+                results_live.append(item_live)
+                print(f"  Без удалённых каналов: {folder / NODEL_DIR / 'report.html'}")
         except Exception:
             print(f"\n  [ошибка построения отчёта для {ds.title}]")
             traceback.print_exc()
@@ -292,6 +358,14 @@ def main() -> int:
             print(f"\nСводный xlsx: {xlsx_path}")
         except Exception:
             print("\n[ошибка построения сводного xlsx]")
+            traceback.print_exc()
+    if results_live:
+        xlsx_live = out_dir / "analysis_summary_no_deleted.xlsx"
+        try:
+            build_summary_xlsx(results_live, xlsx_live)
+            print(f"Сводный xlsx без удалённых каналов: {xlsx_live}")
+        except Exception:
+            print("\n[ошибка построения сводного xlsx без удалённых каналов]")
             traceback.print_exc()
 
     print(f"\nГотово: обработано наборов данных: {len(loaded)}.")

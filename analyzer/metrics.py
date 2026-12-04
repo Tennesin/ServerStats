@@ -1,9 +1,11 @@
 """Этап 2: метрики сервера и пользователей. Работает только с Dataset, без Discord и сети."""
 import math
+import botroot
 import numpy as np
 import pandas as pd
 from loader import Dataset
 
+from config import CHANNEL_GONE_MARK
 from emoji_tools import info_map, label_text
 
 LEVELS = ["низкая", "средняя", "высокая"]
@@ -60,6 +62,7 @@ def grouped_channels(ds: Dataset) -> pd.DataFrame:
         return ch
     ch = ch.copy()
     parent = ds.channel_parent or {}
+    gone = ds.gone_channels or set()
     labels = dict(zip(ch["channel_id"], ch["channel"]))
     gid, glabel, thread = [], [], []
     for cid, label in zip(ch["channel_id"], ch["channel"]):
@@ -73,7 +76,8 @@ def grouped_channels(ds: Dataset) -> pd.DataFrame:
         gid.append(pid)
         glabel.append(labels.get(pid) or label.split(" › ")[0])   # родитель без сообщений: имя берём из подписи ветки
         thread.append(True)
-    ch["group_id"], ch["group_label"], ch["is_thread"] = gid, glabel, thread
+    ch["group_id"], ch["is_thread"] = gid, thread
+    ch["group_label"] = [lab + CHANNEL_GONE_MARK if g in gone else lab for g, lab in zip(gid, glabel)]
     return ch
 
 def _presence_block(ds: Dataset, writers: set, dormant: set, per_user: pd.Series, days):
@@ -330,7 +334,7 @@ def server_metrics(ds: Dataset) -> dict:
             "rel": make_rel(_lvl(D, 14, 28), ["«новый»/«ушёл» = писал/не писал, а не вступил/покинул сервер"]),
         }
 
-    # Каналы (ветки считаются вместе с родительским каналом)
+    # Каналы
     out["channels"] = None
     ch = grouped_channels(ds)
     if ch is not None and not ch.empty:
@@ -342,6 +346,8 @@ def server_metrics(ds: Dataset) -> dict:
         t["thread_messages"] = thr["thread_messages"].reindex(t.index).fillna(0).astype(int)
         t["threads"] = thr["threads"].reindex(t.index).fillna(0).astype(int)
         t["share"] = t["messages"] / t["messages"].sum()
+        gone = ds.gone_channels or set()
+        t["gone"] = [str(i) in gone for i in t.index]
         k_user = ch.groupby("uid")["group_id"].nunique()
         out["channels"] = {
             "table": t, "top3_share": float(t["share"].values[:3].sum()),
@@ -350,6 +356,8 @@ def server_metrics(ds: Dataset) -> dict:
             "mean_channels": float(k_user.mean()),
             "thread_share": float(t["thread_messages"].sum() / t["messages"].sum()),
             "thread_count": int(ch.loc[ch["is_thread"], "channel_id"].nunique()),
+            "gone_count": int(t["gone"].sum()),
+            "gone_share": float(t.loc[t["gone"], "messages"].sum() / t["messages"].sum()),
             "rel": make_rel(_lvl(total_msgs, 300, 2000), []),
         }
 

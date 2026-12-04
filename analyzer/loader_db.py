@@ -79,7 +79,7 @@ def _roles_map(staff: pd.DataFrame, merged: bool) -> dict:
 # ---------- Один сервер ----------
 
 def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare: bool,
-                rx_opt: str, pre_notes: list) -> Dataset:
+                rx_opt: str, pre_notes: list, skip_deleted: bool = False) -> Dataset:
     notes, warnings = list(pre_notes), []
     ident, rules, spam = build_identity(gid), build_rules(gid, ""), build_spam_rules(gid)
     ign = list(ident.ignored)
@@ -97,6 +97,18 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
     excluded = [r.label for r in ch.itertuples() if int(r.channel_id) in excl]
     labels = {int(r.channel_id): r.label for r in ch.itertuples()}
     channel_parent = {str(int(r.channel_id)): int(r.parent_id) for r in ch.itertuples() if pd.notna(r.parent_id)}
+    # ---- удалённые каналы (по снимку каналов) ----
+    deleted_ids: set = set()
+    if _has_table(db, "channel_snapshot"):
+        deleted_ids = {int(r[0]) for r in db.execute(
+            "SELECT channel_id FROM channel_snapshot WHERE guild_id=? AND present=0", (gid,))}
+        deleted_ids |= {int(r.channel_id) for r in ch.itertuples()          # ветки удалённых каналов
+                        if pd.notna(r.parent_id) and int(r.parent_id) in deleted_ids}
+    if _meta(db, f"channels_snapshot_ts:{gid}") is None:
+        warnings.append("Снимок каналов ещё не сохранён в базе: удалённые каналы не определяются. "
+                        "Выполните -sync.")
+    # drop: каналы, чьи данные не попадают в этот набор (правила исключения + при необходимости удалённые)
+    drop = (excl | deleted_ids) if skip_deleted else set(excl)
     n_rules = len(rules.names) + len(rules.ids)
     if n_rules and not excluded:
         notes.append(f"Заданы правила исключения чатов ({n_rules}): такие каналы бот не читает вообще, "
@@ -137,7 +149,16 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
                  "reply_state, has_text FROM messages WHERE guild_id=? AND day BETWEEN ? AND ?",
              (gid, lo, hi))
     msg["reply_to"] = msg["reply_to"].astype("int64")
-    msg = msg[~msg["channel_id"].isin(excl) & ~msg["author_id"].isin(ign)].copy()
+    msg = msg[~msg["channel_id"].isin(excl) & ~msg["author_id"].isin(ign)]
+    in_gone = msg["channel_id"].isin(deleted_ids) & (msg["day"] >= mid)
+    gone_messages = int(in_gone.sum())
+    gone_with_msgs = int(msg.loc[in_gone, "channel_id"].nunique())
+    if skip_deleted:
+        msg = msg[~msg["channel_id"].isin(deleted_ids)]
+        if gone_messages:
+            notes.append(f"Данные удалённых каналов и веток исключены: каналов {gone_with_msgs}, "
+                         f"сообщений {gone_messages}.")
+    msg = msg.copy()
     msg["uid"] = _canon(msg["author_id"], ident)
     cur, prev = msg[msg["day"] >= mid], msg[msg["day"] < mid]
     counts = cur.groupby("uid").size()
@@ -187,7 +208,7 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
                 "JOIN messages m ON m.message_id = t.message_id "
                 "WHERE m.guild_id=? AND m.day >= ? AND m.day <= ?", (gid, mid, hi))
     mq["reply_to"] = mq["reply_to"].astype("int64")
-    mq = mq[~mq["channel_id"].isin(excl) & ~mq["author_id"].isin(ign)
+    mq = mq[~mq["channel_id"].isin(drop) & ~mq["author_id"].isin(ign)
             & ~mq["target_id"].isin(ign) & ~mq["target_id"].isin(bots)].copy()
     mq["uid"], mq["t"] = _canon(mq["author_id"], ident), _canon(mq["target_id"], ident)
     mq["rd"] = _canon(mq["reply_to"], ident).where(mq["reply_to"] != 0, -1)
@@ -204,7 +225,7 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
     eq = _q(db, "SELECT m.message_id, m.author_id, m.channel_id, m.day, m.hour, e.key, e.only FROM emoji e "
                 "JOIN messages m ON m.message_id = e.message_id "
                 "WHERE m.guild_id=? AND m.day >= ? AND m.day <= ?", (gid, mid, hi))
-    eq = eq[~eq["channel_id"].isin(excl) & ~eq["author_id"].isin(ign)].copy()
+    eq = eq[~eq["channel_id"].isin(drop) & ~eq["author_id"].isin(ign)].copy()
     eq["uid"] = _canon(eq["author_id"], ident)
     sm = _spam_mask(eq, spam)
     spam_filtered += int(sm.sum())
@@ -248,7 +269,7 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
         rq = _q(db, "SELECT r.message_id, m.author_id, m.channel_id, m.day, m.hour, r.key, r.count, r.fetched "
                     "FROM reactions r JOIN messages m ON m.message_id = r.message_id "
                     "WHERE m.guild_id=? AND m.day >= ? AND m.day <= ?", (gid, mid, hi))
-        rq = rq[~rq["channel_id"].isin(excl) & ~rq["author_id"].isin(ign)].copy()
+        rq = rq[~rq["channel_id"].isin(drop) & ~rq["author_id"].isin(ign)].copy()
         rq["uid"] = _canon(rq["author_id"], ident)
         sm = _spam_mask(rq, spam)
         spam_filtered += int(rq.loc[sm, "count"].sum())                  # реакция целиком
@@ -429,6 +450,8 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
         audit_total=audit["total"], audit_skipped=audit["skipped"], audit_unknown_actor=audit["unknown"],
         has_presence=has_presence, presence=presence, has_roles=len(role_table) > 0,
         member_roles=member_roles, role_table=role_table, channel_parent=channel_parent,
+        gone_channels={str(i) for i in deleted_ids}, gone_messages=gone_messages,
+        gone_with_msgs=gone_with_msgs, skip_deleted=skip_deleted,
         sync_info={title: sync},
     )
     return ds
@@ -613,15 +636,21 @@ def _merge(items: list, label: str, path: Path) -> Dataset:
         audit_unknown_actor=sum(d.audit_unknown_actor for d in items),
         has_presence=all(d.has_presence for d in items), presence=frames("presence", PRESENCE_COLS),
         has_roles=any(d.has_roles for d in items), member_roles=frames("member_roles", MEMBER_ROLE_COLS),
-        role_table=frames("role_table", ROLE_COLS), channel_parent=chp, sync_info=sync_info,
+        role_table=frames("role_table", ROLE_COLS), channel_parent=chp,
+        gone_channels=set().union(*(d.gone_channels for d in items)),
+        gone_messages=sum(d.gone_messages for d in items),
+        gone_with_msgs=sum(d.gone_with_msgs for d in items),
+        skip_deleted=items[0].skip_deleted,
+        sync_info=sync_info,
     )
 
 # ---------- Точка входа ----------
 
 def load_db(db_path=None, guild_ids=None, period=None, start=None, end=None,
-            compare: bool = False, reactions: str = "auto"):
+            compare: bool = False, reactions: str = "auto", skip_deleted: bool = False):
     """Читает базу бота. Возвращает (список Dataset: серверы, затем суммарный, имя папки для отчётов).
-    guild_ids=None — все серверы из базы. Бросает LoaderError."""
+    guild_ids=None — все серверы из базы. skip_deleted=True — данные удалённых каналов исключаются.
+    Бросает LoaderError."""
     path = Path(db_path).expanduser() if db_path else Path(DB_PATH)
     if not path.exists():
         raise LoaderError(f"База не найдена: {path}")
@@ -664,8 +693,9 @@ def load_db(db_path=None, guild_ids=None, period=None, start=None, end=None,
                 cmp = False
                 pre.append("Сравнение с предыдущим периодом отключено: он начался бы раньше "
                            f"начала истории сервера ({g_start.strftime(DATE_FMT)}).")
-            print(f"▶ Читаю «{titles[g]}» ({g})…")
-            ds = _load_guild(db, path, g, titles[g], gs, e, cmp, reactions, pre)
+            mode = " (без удалённых каналов)" if skip_deleted else ""
+            print(f"▶ Читаю «{titles[g]}» ({g}){mode}…")
+            ds = _load_guild(db, path, g, titles[g], gs, e, cmp, reactions, pre, skip_deleted)
             ds.period_text = _period_text(label, gs, e)
             items.append(ds)
         if not items:

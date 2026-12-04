@@ -140,6 +140,14 @@ def chart_segments(seg):
     ax.legend(frameon=False)
     return _png(fig)
 
+def _chan_lab(text, width: int = 40) -> str:
+    """Подпись канала для графика: пометка «(удалён)» не должна обрезаться."""
+    mark = S.CHANNEL_GONE_MARK
+    text = str(text)
+    if mark and text.endswith(mark):
+        return _lab(text[: -len(mark)], width - len(mark)) + mark
+    return _lab(text, width)
+
 def chart_channels(table, top: int = 10):
     if table is None or table.empty:
         return None
@@ -147,7 +155,7 @@ def chart_channels(table, top: int = 10):
     fig, ax = plt.subplots(figsize=(9, 0.4 * len(t) + 1.2))
     ax.barh(range(len(t)), t["messages"], color=BLUE)
     ax.set_yticks(range(len(t)))
-    ax.set_yticklabels([_lab(c, 40) for c in t["channel"]])
+    ax.set_yticklabels([_chan_lab(c, 40) for c in t["channel"]])
     ax.invert_yaxis()
     mx = float(t["messages"].max())
     for i, v in enumerate(t["messages"]):

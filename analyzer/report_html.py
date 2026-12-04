@@ -49,7 +49,7 @@ summary{cursor:pointer;font-weight:600}
 .spec{border-left:4px solid var(--accent)}
 .spec p{margin:6px 0 0}
 .theme-toggle{display:inline-flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;
-background:var(--card);border:1px solid var(--line);border-radius:8px;padding:4px 10px;margin:0 0 12px}
+background:var(--card);border:1px solid var(--line);border-radius:8px;padding:4px 10px;margin:0 10px 12px 0}
 .theme-toggle input{width:15px;height:15px;cursor:pointer}
 .key{border-left:4px solid var(--accent)}
 .key ul{margin:6px 0 0 20px}
@@ -164,7 +164,37 @@ _TOOLBAR = (
     "document.getElementById('sec-close').onclick=function(){all(false);};})();</script>"
 )
 
-def page(title: str, body: str) -> str:
+def _deleted_toggle(toggle) -> str:
+    """Галочка «С учётом удалённых каналов» в самом начале страницы.
+    toggle: {"checked": bool, "url": относительная ссылка на тот же отчёт в другом наборе}.
+    None: удалённых данных нет, галочка включена и недоступна."""
+    if toggle is None:
+        return ('<label class="theme-toggle" title="В этом наборе данных нет сообщений из удалённых каналов">'
+                '<input type="checkbox" checked disabled> С учётом удалённых каналов</label>')
+    url = json.dumps(toggle["url"], ensure_ascii=True).replace("</", "<\\/")
+    init = "true" if toggle["checked"] else "false"
+    return ('<label class="theme-toggle"><input type="checkbox" id="del-toggle"> '
+            'С учётом удалённых каналов</label>'
+            "<script>(function(){var cb=document.getElementById('del-toggle');var init=%s;cb.checked=init;"
+            "window.addEventListener('pageshow',function(){cb.checked=init;});"
+            "cb.addEventListener('change',function(){location.href=%s;});})();</script>") % (init, url)
+
+def _deleted_box(ds, toggle) -> str:
+    """Пояснение про удалённые каналы в шапке серверного отчёта."""
+    if not ds.gone_messages:
+        return ""
+    total = ds.total_messages + (ds.gone_messages if ds.skip_deleted else 0)
+    share = pct(ds.gone_messages / total) if total else "—"
+    if ds.skip_deleted:
+        return ('<div class="box warn"><b>Режим «без удалённых каналов».</b> Из отчёта исключены данные каналов '
+                f'и веток, которых уже нет в Discord: {ds.gone_with_msgs} шт., {num(ds.gone_messages)} сообщений '
+                f'({share} от всех сообщений периода). Метрики, графики и СЗП пересчитаны без них.</div>')
+    tail = " Чтобы увидеть отчёт без них, снимите галочку вверху страницы." if toggle else ""
+    return ('<div class="box muted">В отчёт входят сообщения из удалённых каналов и веток '
+            f'({ds.gone_with_msgs} шт., {num(ds.gone_messages)} сообщений, {share} от всех). '
+            f'Такие каналы помечены «(удалён)».{tail}</div>')
+
+def page(title: str, body: str, toggle=None) -> str:
     stamp = datetime.now().strftime("%d.%m.%Y %H:%M")
     body = _fold(body)
     bar = _TOOLBAR if '<details class="sec"' in body else ""
@@ -173,7 +203,7 @@ def page(title: str, body: str) -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"{_THEME_HEAD_JS}"
         f"<title>{esc(title)}</title><style>{CSS}</style></head><body><div class=\"wrap\">"
-        f'{_THEME_TOGGLE}{bar}{body}<p class="muted">Сформировано: {stamp}</p></div></body></html>'
+        f'{_deleted_toggle(toggle)}{_THEME_TOGGLE}{bar}{body}<p class="muted">Сформировано: {stamp}</p></div></body></html>'
     )
 
 def _link(uid, name, linked, prefix: str = "users/"):
@@ -431,7 +461,8 @@ def _key_findings(ds, sm, um, sk) -> str:
         items.append("Самые значимые по СЗП: " + ", ".join(top) + ".")
     return '<div class="box key"><b>Главное</b>' + ul(items) + "</div>"
 
-def build_server_html(ds, sm, um, sk, linked, emoji_html: str = "", admin_html: str = "") -> str:
+def build_server_html(ds, sm, um, sk, linked, emoji_html: str = "", admin_html: str = "",
+                      toggle=None) -> str:
     rel = sm["reliability"]
     kind = "Суммарный отчёт" if ds.is_merged else "Отчёт по серверу"
     b = [
@@ -444,6 +475,9 @@ def build_server_html(ds, sm, um, sk, linked, emoji_html: str = "", admin_html: 
     if rel["notes"]:
         box += ul(rel["notes"])
     b.append(f'<div class="box">{box}</div>')
+    dbox = _deleted_box(ds, toggle)
+    if dbox:
+        b.append(dbox)
     if ds.warnings:
         b.append(f'<div class="box warn"><b>Предупреждения при чтении файла</b>{ul(ds.warnings)}</div>')
     if ds.notes and ds.is_merged:
@@ -454,7 +488,7 @@ def build_server_html(ds, sm, um, sk, linked, emoji_html: str = "", admin_html: 
 
     if sm["empty"]:
         b.append("<p>За выбранный период сообщений нет.</p>")
-        return page(f"{ds.title} — анализ", "".join(b))
+        return page(f"{ds.title} — анализ", "".join(b), toggle)
 
     ov = sm["overview"]
     b.append('<div class="cards">' + "".join([
@@ -519,7 +553,7 @@ def build_server_html(ds, sm, um, sk, linked, emoji_html: str = "", admin_html: 
         ]))
         b.append(img(C.chart_heatmap(t["matrix"], ds.tz), "Тепловая карта"))
 
-    # Каналы (ветки свёрнуты в родительский канал)
+    # Каналы
     chn = sm["channels"]
     if chn:
         b.append(h2("Каналы", chn["rel"]))
@@ -531,6 +565,10 @@ def build_server_html(ds, sm, um, sk, linked, emoji_html: str = "", admin_html: 
         if chn["thread_count"]:
             lines.append(f"Веток: {chn['thread_count']}; они свёрнуты в родительские каналы, "
                          f"в них {pct(chn['thread_share'])} сообщений.")
+        if chn["gone_count"]:
+            lines.append(f"Удалены из Discord (по последнему снимку каналов): {chn['gone_count']} шт., "
+                         f"на них приходится {pct(chn['gone_share'])} сообщений. В таблице и на графике они "
+                         "помечены «(удалён)»; ветки удалённых каналов учтены вместе с ними.")
         b.append(ul(lines))
         b.append(img(C.chart_channels(chn["table"]), "Топ каналов"))
         b.append(table(["Канал", "Сообщений", "Доля", "Авторов", "В т.ч. в ветках"],
@@ -632,7 +670,7 @@ def build_server_html(ds, sm, um, sk, linked, emoji_html: str = "", admin_html: 
         b.append(szp_widget_html(sk, um, linked))
         b.append(method_html())
 
-    return page(f"{ds.title} — анализ", "".join(b))
+    return page(f"{ds.title} — анализ", "".join(b), toggle)
 
 # ---------- Индивидуальный отчёт ----------
 
@@ -741,7 +779,8 @@ def _reply_section(ds, uid, r) -> str:
     parts.append(f'<p class="muted">{note}</p>')
     return "".join(parts)
 
-def build_user_html(ds, uid, um, sk, days, avatar=None, emoji_html: str = "", status_html: str = "") -> str:
+def build_user_html(ds, uid, um, sk, days, avatar=None, emoji_html: str = "", status_html: str = "",
+                    toggle=None) -> str:
     r, s = um.loc[uid], sk.loc[uid]
     D = len(days)
     W = S.SZP_WEIGHTS
@@ -816,7 +855,7 @@ def build_user_html(ds, uid, um, sk, days, avatar=None, emoji_html: str = "", st
                  f"ночью — {pct(r['night_share'])}, в выходные — {pct(r['weekend_share'])} "
                  f"(часовой пояс {esc(ds.tz or '—')}).</p>")
 
-    # Каналы (ветки свёрнуты в родительский канал)
+    # Каналы
     chn = M.grouped_channels(ds)
     if chn is not None and len(chn):
         mine_ch = chn[chn["uid"] == uid]
@@ -833,8 +872,11 @@ def build_user_html(ds, uid, um, sk, days, avatar=None, emoji_html: str = "", st
                            num_cols=(1, 2, 3)))
             if len(g) > 8:
                 b.append(f'<p class="muted">Показаны 8 из {len(g)} каналов; ветки учтены вместе с родительским каналом.</p>')
+            if any(str(n).endswith(S.CHANNEL_GONE_MARK) for n in g.head(8).index):
+                b.append('<p class="muted">Каналы с пометкой «(удалён)» уже удалены из Discord (по последнему '
+                         "снимку каналов). Чтобы пересчитать отчёт без них, снимите галочку вверху страницы.</p>")
 
     b.append(_reply_section(ds, uid, r))
     if emoji_html:
         b.append(emoji_html)
-    return page(f"{r['name']} — индивидуальный отчёт", "".join(b))
+    return page(f"{r['name']} — индивидуальный отчёт", "".join(b), toggle)
