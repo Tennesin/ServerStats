@@ -213,7 +213,7 @@ def _from_db(args):
         raise LoaderError(str(ex))
     loaded, _folder = load_db(args.db, ids, period, args.start, args.end, args.compare, args.reactions)
     live = []
-    if any(ds.gone_messages for ds in loaded):          # есть что исключать: читаем второй раз
+    if args.with_deleted and any(ds.gone_messages for ds in loaded):   # второй набор только по флагу
         live, _folder = load_db(args.db, ids, period, args.start, args.end, args.compare, args.reactions,
                                 skip_deleted=True)
     return loaded, live, default_out_dir(s, e, key)
@@ -308,6 +308,9 @@ def main() -> int:
     ap.add_argument("--start", help="дата начала дд.мм.гггг")
     ap.add_argument("--end", help="дата конца дд.мм.гггг (по умолчанию вчера)")
     ap.add_argument("--compare", action="store_true", help="сравнить с предыдущим периодом такой же длины")
+    ap.add_argument("--with-deleted", action="store_true",
+                    help="дополнительно построить набор отчётов без удалённых каналов "
+                         "(подпапка no_deleted) и добавить галочку «С учётом удалённых каналов»")
     ap.add_argument("--reactions", choices=["auto", "counts", "full"], default="auto",
                     help="режим реакций: auto — как собрано в базе")
     ap.add_argument("--top", type=int, default=10, help="сколько пользователей показать в топе (0 — не показывать)")

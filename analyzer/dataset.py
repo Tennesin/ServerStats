@@ -107,6 +107,10 @@ class Dataset:
     role_table: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=ROLE_COLS))
     channel_parent: dict = field(default_factory=dict)  # channel_id (строка) -> ID родительского канала
     sync_info: dict = field(default_factory=dict)       # название сервера -> SyncInfo
+    gone_channels: set = field(default_factory=set)   # ID (строки) каналов и веток, которых уже нет в Discord
+    gone_messages: int = 0                            # сообщений периода в удалённых каналах (считается всегда)
+    gone_with_msgs: int = 0                           # сколько удалённых каналов и веток имели сообщения в периоде
+    skip_deleted: bool = False                        # True: данные удалённых каналов исключены из этого набора
 
     @property
     def total_messages(self) -> int:

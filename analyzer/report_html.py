@@ -165,12 +165,9 @@ _TOOLBAR = (
 )
 
 def _deleted_toggle(toggle) -> str:
-    """Галочка «С учётом удалённых каналов» в самом начале страницы.
-    toggle: {"checked": bool, "url": относительная ссылка на тот же отчёт в другом наборе}.
-    None: удалённых данных нет, галочка включена и недоступна."""
+    """Галочка «С учётом удалённых каналов» в самом начале страницы."""
     if toggle is None:
-        return ('<label class="theme-toggle" title="В этом наборе данных нет сообщений из удалённых каналов">'
-                '<input type="checkbox" checked disabled> С учётом удалённых каналов</label>')
+        return ""
     url = json.dumps(toggle["url"], ensure_ascii=True).replace("</", "<\\/")
     init = "true" if toggle["checked"] else "false"
     return ('<label class="theme-toggle"><input type="checkbox" id="del-toggle"> '
@@ -189,7 +186,10 @@ def _deleted_box(ds, toggle) -> str:
         return ('<div class="box warn"><b>Режим «без удалённых каналов».</b> Из отчёта исключены данные каналов '
                 f'и веток, которых уже нет в Discord: {ds.gone_with_msgs} шт., {num(ds.gone_messages)} сообщений '
                 f'({share} от всех сообщений периода). Метрики, графики и СЗП пересчитаны без них.</div>')
-    tail = " Чтобы увидеть отчёт без них, снимите галочку вверху страницы." if toggle else ""
+    if toggle:
+        tail = " Чтобы увидеть отчёт без них, снимите галочку вверху страницы."
+    else:
+        tail = " Отчёт без них можно построить, запустив анализатор с флагом --with-deleted."
     return ('<div class="box muted">В отчёт входят сообщения из удалённых каналов и веток '
             f'({ds.gone_with_msgs} шт., {num(ds.gone_messages)} сообщений, {share} от всех). '
             f'Такие каналы помечены «(удалён)».{tail}</div>')
@@ -873,8 +873,9 @@ def build_user_html(ds, uid, um, sk, days, avatar=None, emoji_html: str = "", st
             if len(g) > 8:
                 b.append(f'<p class="muted">Показаны 8 из {len(g)} каналов; ветки учтены вместе с родительским каналом.</p>')
             if any(str(n).endswith(S.CHANNEL_GONE_MARK) for n in g.head(8).index):
+                hint = " Чтобы пересчитать отчёт без них, снимите галочку вверху страницы." if toggle else ""
                 b.append('<p class="muted">Каналы с пометкой «(удалён)» уже удалены из Discord (по последнему '
-                         "снимку каналов). Чтобы пересчитать отчёт без них, снимите галочку вверху страницы.</p>")
+                         f"снимку каналов).{hint}</p>")
 
     b.append(_reply_section(ds, uid, r))
     if emoji_html:
