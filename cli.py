@@ -1,6 +1,5 @@
 """Управление из терминала: -stats, -sync, -servers, -cancel.
 Справка — в файле, который создаёт help_gen.py."""
-
 import asyncio
 import os
 import shlex
@@ -9,6 +8,7 @@ import threading
 import time
 from datetime import datetime
 from dataclasses import replace
+from typing import Optional
 import re
 import discord
 import emoji as emoji_lib
