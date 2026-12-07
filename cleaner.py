@@ -16,7 +16,7 @@ CLEAR_NUM_MAX = 100          # максимум в режиме «число»
 CLEAR_RANGE_MAX = 1000       # максимум сообщений за один запуск в режиме after / after+before
 CLEAR_SCAN_MAX = 5000        # сколько сообщений максимум просматривать при поиске
 BULK_AGE = timedelta(days=14) - timedelta(minutes=5)   # старше — Discord не даёт удалять пачкой
-DB_TABLES = ("messages", "mentions", "emoji", "reactions", "reaction_users")
+DB_TABLES = ("messages", "mentions", "emoji", "stickers", "reactions", "reaction_users")
 
 USAGE = (
     "Использование:\n"

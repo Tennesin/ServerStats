@@ -399,6 +399,23 @@ async def handle_console_line(bot: discord.Client, line: str):
             kind = " (анимированный)" if e.animated else ""
             print(f"  {e.id}  {e.name}{kind}  ->  {e}", flush=True)
         print(f"Эмодзи: {len(found)} из {len(g.emojis)}", flush=True)
+    elif cmd == "-stickers":
+        if not args or not args[0].isdigit():
+            print("Использование: -stickers ID_сервера [часть названия]", flush=True)
+            return
+        g = bot.get_guild(int(args[0]))
+        if g is None:
+            print(f"⚠ Сервер {args[0]} не найден среди серверов бота.", flush=True)
+            return
+        part = args[1].casefold() if len(args) > 1 else ""
+        try:
+            stickers = list(await g.fetch_stickers())
+        except discord.HTTPException:
+            stickers = list(g.stickers)
+        found = sorted((s for s in stickers if part in s.name.casefold()), key=lambda x: x.name.casefold())
+        for s in found:
+            print(f"  s:{s.id}  {s.name}  [{getattr(s.format, 'name', s.format)}]  {s.emoji or ''}", flush=True)
+        print(f"Стикеры: {len(found)} из {len(stickers)}", flush=True)
     elif cmd == "-cancel":
         _cli["cancel"] = True
         for st in running.values():

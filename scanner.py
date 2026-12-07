@@ -29,6 +29,23 @@ COUNTED_TYPES = {discord.MessageType.default, discord.MessageType.reply}
 
 running: dict[int, "ScanState"] = {}      # guild_id -> активный сбор
 background_tasks: set[asyncio.Task] = set()
+_sticker_origin_cache: dict = {}      # id стикера
+
+async def sticker_origin(st, own_ids) -> int:
+    """0 - стикер этого сервера, 1 - стикер другого сервера, 2 - стандартный стикер Discord."""
+    if st.id in own_ids:
+        return 0
+    got = _sticker_origin_cache.get(st.id)
+    if got is None:
+        got = 1
+        try:
+            full = await st.fetch()
+            if isinstance(full, discord.StandardSticker):
+                got = 2
+            _sticker_origin_cache[st.id] = got      # запоминаем только удачный ответ
+        except discord.HTTPException:
+            pass
+    return got
 
 def chan_label(ch) -> str:
     if isinstance(ch, discord.Thread) and ch.parent is not None:
@@ -835,6 +852,7 @@ class Batch:
         self.messages, self.mentions, self.emoji = [], [], []
         self.reactions, self.rx_users, self.rx_clear = [], [], []
         self.users_seen, self.users_new, self.emoji_info = [], [], []
+        self.stickers, self.sticker_info = [], []
 
     def __len__(self):
         return len(self.messages)
@@ -848,6 +866,12 @@ def flush_batch(db, b: Batch, channel_id: int, watermark: int):
         db.executemany(
             "INSERT INTO emoji_info VALUES (?,?,?,?,?) ON CONFLICT(guild_id,key) "
             "DO UPDATE SET name=excluded.name, external=excluded.external", b.emoji_info)
+        db.executemany("INSERT OR IGNORE INTO stickers VALUES (?,?,?)", b.stickers)
+        # «свой» (0) не перетирается: стикер могли удалить с сервера, он от этого не становится чужим
+        db.executemany(
+            "INSERT INTO sticker_info VALUES (?,?,?,?,?) ON CONFLICT(guild_id,key) "
+            "DO UPDATE SET name=excluded.name, format=excluded.format, "
+            "external=min(sticker_info.external, excluded.external)", b.sticker_info)
         # люди, известные только по упоминанию/ответу/реакции: существующие записи не затираем
         db.executemany(
             "INSERT OR IGNORE INTO users (guild_id,uid,display_name,username,is_bot) VALUES (?,?,?,?,?)",
@@ -867,9 +891,8 @@ def flush_batch(db, b: Batch, channel_id: int, watermark: int):
                    (watermark, channel_id))
 
 async def store_message(b: Batch, m: discord.Message, ch, guild: discord.Guild, params: ScanParams,
-                        state: ScanState, own_emoji_ids):
-    """Раскладывает одно сообщение по строкам. Игнор, слияние и антиспам здесь НЕ применяются
-    (они применяются при чтении из базы)."""
+                        state: ScanState, own_emoji_ids, own_sticker_ids=frozenset()):
+    """Раскладывает одно сообщение по строкам."""
     local = m.created_at.astimezone(TZ)
     ts = int(m.created_at.timestamp())
     author = m.author
@@ -891,7 +914,7 @@ async def store_message(b: Batch, m: discord.Message, ch, guild: discord.Guild, 
         b.mentions.append((m.id, u.id))
         b.users_new.append((guild.id, u.id, u.display_name, u.name, int(u.bot)))
 
-    # Эмодзи в тексте: один тип — один раз на сообщение
+    # Эмодзи в тексте
     if m.content:
         found, only = parse_emoji(m.content)
         seen_keys = set()
@@ -902,6 +925,19 @@ async def store_message(b: Batch, m: discord.Message, ch, guild: discord.Guild, 
             b.emoji.append((m.id, key, int(only)))
             external = int(bool(cid) and cid not in own_emoji_ids)
             b.emoji_info.append((guild.id, key, ename, int(animated), external))
+
+    # Стикеры
+    if m.stickers:
+        no_text = int(not (m.content or "").strip())
+        seen_st = set()
+        for st in m.stickers:
+            if st.id in seen_st:
+                continue
+            seen_st.add(st.id)
+            origin = await sticker_origin(st, own_sticker_ids)
+            fmt = str(getattr(st.format, "name", st.format))
+            b.stickers.append((m.id, f"s:{st.id}", no_text))
+            b.sticker_info.append((guild.id, f"s:{st.id}", st.name, fmt, origin))
 
     # Реакции
     if params.reactions != "off":
@@ -943,7 +979,8 @@ async def store_message(b: Batch, m: discord.Message, ch, guild: discord.Guild, 
                        local.hour, local.weekday(), int(m.type == discord.MessageType.reply),
                        reply_to, reply_state, int(bool(m.content))))
 
-async def sync_channel(db, guild: discord.Guild, ch, params: ScanParams, state: ScanState, own_emoji_ids):
+async def sync_channel(db, guild: discord.Guild, ch, params: ScanParams, state: ScanState,
+                       own_emoji_ids, own_sticker_ids=frozenset()):
     label = chan_label(ch)
     wm = db.execute("SELECT last_synced_id FROM channels WHERE channel_id=?", (ch.id,)).fetchone()[0]
     refresh = params.reactions != "off"
@@ -971,7 +1008,7 @@ async def sync_channel(db, guild: discord.Guild, ch, params: ScanParams, state: 
                 break
             state.seen += 1
             if not (m.author.bot or m.type not in COUNTED_TYPES):
-                await store_message(b, m, ch, guild, params, state, own_emoji_ids)
+                await store_message(b, m, ch, guild, params, state, own_emoji_ids, own_sticker_ids)
                 state.counted += 1
             last_id = max(last_id, m.id)          # после полной обработки сообщения
             if len(b) >= SYNC_BATCH:
@@ -1020,13 +1057,17 @@ async def sync_guild(guild: discord.Guild, params: ScanParams, bot_user_id: int,
         own_emoji_ids = frozenset(e.id for e in await guild.fetch_emojis())
     except discord.HTTPException:
         own_emoji_ids = frozenset(e.id for e in guild.emojis)
+    try:
+        own_sticker_ids = frozenset(s.id for s in await guild.fetch_stickers())
+    except discord.HTTPException:
+        own_sticker_ids = frozenset(s.id for s in guild.stickers)
 
     sem = asyncio.Semaphore(CONCURRENCY)
 
     async def one(ch):
         async with sem:
             if not state.cancelled:
-                await sync_channel(db, guild, ch, params, state, own_emoji_ids)
+                await sync_channel(db, guild, ch, params, state, own_emoji_ids, own_sticker_ids)
 
     tasks = [asyncio.create_task(one(c)) for c in channels]
     try:

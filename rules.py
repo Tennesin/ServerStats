@@ -149,8 +149,7 @@ def build_rules(guild_id: int, extra_text: Optional[str]) -> ExcludeRules:
 # ---------- Антиспам-фильтры эмодзи ----------
 
 def build_spam_rules(guild_id: int) -> dict:
-    """SPAM_FILTER сервера -> {ключ эмодзи: [(дата, час_начала, час_конца), ...]}.
-    Ключи те же, что у parse_emoji: "c:<id>" и "u:<символ>". Битые правила пропускаются с предупреждением."""
+    """SPAM_FILTER сервера."""
     rules: dict = defaultdict(list)
     for item in SPAM_FILTER.get(guild_id, ()):
         try:
@@ -162,7 +161,12 @@ def build_spam_rules(guild_id: int) -> dict:
             emo_s = str(emo).strip()
             if not emo_s:
                 raise ValueError("пустой эмодзи")
-            key = f"c:{int(emo_s)}" if emo_s.isdigit() else "u:" + normalize_unicode(emo_s)
+            if emo_s.lower().startswith("s:") and emo_s[2:].isdigit():
+                key = f"s:{int(emo_s[2:])}"                       # стикер
+            elif emo_s.isdigit():
+                key = f"c:{int(emo_s)}"                           # кастомный эмодзи
+            else:
+                key = "u:" + normalize_unicode(emo_s)             # Unicode-эмодзи
         except (TypeError, ValueError) as e:
             log.warning("SPAM_FILTER[%s]: правило %r пропущено (%s)", guild_id, item, e)
             continue

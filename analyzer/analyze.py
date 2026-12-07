@@ -18,10 +18,14 @@ from urllib.parse import quote
 import settings as S
 from loader import Dataset, LoaderError, load_db
 from metrics import (
-    TREND_WINDOW, calendar_days, emoji_server_metrics, emoji_user_metrics,
-    presence_user_metrics, reaction_server_metrics, reaction_user_metrics, server_metrics, user_metrics
+    TREND_WINDOW, calendar_days, emoji_catalog_metrics, emoji_server_metrics, emoji_user_metrics,
+    presence_user_metrics, reaction_server_metrics, reaction_user_metrics, server_metrics,
+    sticker_catalog_metrics, sticker_server_metrics, sticker_user_metrics, user_metrics
 )
-from report_emoji import EmojiImages, build_server_emoji_html, build_user_emoji_html
+from report_emoji import (
+    EmojiImages, build_server_catalog_html, build_server_emoji_html,
+    build_server_sticker_html, build_user_emoji_html, build_user_sticker_html
+)
 from report_reactions import build_server_reactions_html, build_user_reactions_html
 from report_audit import build_server_audit_html, build_user_audit_html
 from report_roles import build_server_roles_html, build_user_status_html
@@ -103,14 +107,18 @@ def _avatar(args, url: str):
     return cache[url]
 
 def prepare_reports(ds: Dataset, args) -> dict:
-    """Все расчёты набора (без записи файлов): метрики, СЗП, кому нужен личный отчёт и как он называется."""
+    """Все расчёты набора."""
     sm = server_metrics(ds)
     um = user_metrics(ds)
     if len(um):
         um = um.join(emoji_user_metrics(ds, um))
+        um = um.join(sticker_user_metrics(ds, um))
         um = um.join(reaction_user_metrics(ds, um))
         um = um.join(presence_user_metrics(ds, um))
     em = emoji_server_metrics(ds, um, sm)
+    st = sticker_server_metrics(ds, um, sm)
+    ec = emoji_catalog_metrics(ds, sm)
+    sc = sticker_catalog_metrics(ds, sm)
     rx = reaction_server_metrics(ds, um, sm)
     sk = compute_szp(ds, um, args.top_n, args.min_szp) if len(um) else pd.DataFrame()
 
@@ -120,7 +128,8 @@ def prepare_reports(ds: Dataset, args) -> dict:
         used = set()
         for uid in chosen:
             fnames[uid] = user_filename(um.loc[uid], uid, used)
-    return {"ds": ds, "sm": sm, "um": um, "sk": sk, "em": em, "rx": rx, "chosen": chosen, "fnames": fnames}
+    return {"ds": ds, "sm": sm, "um": um, "sk": sk, "em": em, "st": st, "ec": ec, "sc": sc, "rx": rx,
+            "chosen": chosen, "fnames": fnames}
 
 def _toggle(tg, kind: str, uid=None):
     """Параметры галочки «С учётом удалённых каналов» для страницы: куда перейти при переключении."""
@@ -136,7 +145,8 @@ def _toggle(tg, kind: str, uid=None):
 
 def write_reports(ctx: dict, folder: Path, args, tg) -> None:
     """Пишет HTML набора в папку folder."""
-    ds, sm, um, sk, em, rx = ctx["ds"], ctx["sm"], ctx["um"], ctx["sk"], ctx["em"], ctx["rx"]
+    ds, sm, um, sk = ctx["ds"], ctx["sm"], ctx["um"], ctx["sk"]
+    em, st, ec, sc, rx = ctx["em"], ctx["st"], ctx["ec"], ctx["sc"], ctx["rx"]
     imgs = vars(args).setdefault("emoji_images", EmojiImages(enabled=not args.no_avatars))
     (folder / "users").mkdir(parents=True, exist_ok=True)
 
@@ -146,8 +156,9 @@ def write_reports(ctx: dict, folder: Path, args, tg) -> None:
         for uid in ctx["chosen"]:
             fname = ctx["fnames"][uid]
             avatar = _avatar(args, str(um.loc[uid, "avatar"]))
-            # В конце личного отчёта: эмодзи, реакции, затем журнал аудита (только у тех, у кого он есть)
+            # В конце личного отчёта: эмодзи, стикеры, реакции, затем журнал аудита (только у тех, у кого он есть)
             user_extra = (build_user_emoji_html(ds, uid, um, em, imgs)
+                          + build_user_sticker_html(ds, uid, um, st, imgs)
                           + build_user_reactions_html(ds, uid, um, rx, imgs)
                           + build_user_audit_html(ds, uid, sk))
             status = build_user_status_html(ds, uid, um)
@@ -156,6 +167,8 @@ def write_reports(ctx: dict, folder: Path, args, tg) -> None:
             (folder / "users" / fname).write_text(html_text, encoding="utf-8")
             linked[uid] = fname
     server_emoji = (build_server_emoji_html(ds, em, um, linked, imgs)
+                    + build_server_sticker_html(ds, st, um, linked, imgs)
+                    + build_server_catalog_html(ds, ec, sc, imgs)
                     + build_server_reactions_html(ds, rx, um, linked, imgs))
     server_admin = build_server_audit_html(ds, linked) + build_server_roles_html(ds)
     (folder / "report.html").write_text(
@@ -180,7 +193,8 @@ def make_reports(ds: Dataset, live_ds, out_dir: Path, args):
         write_reports(ctx_live, folder / NODEL_DIR, args, tg_live)
 
     def item(c):
-        return {"ds": c["ds"], "sm": c["sm"], "um": c["um"], "sk": c["sk"], "em": c["em"], "rx": c["rx"]}
+        return {"ds": c["ds"], "sm": c["sm"], "um": c["um"], "sk": c["sk"], "em": c["em"],
+                "st": c["st"], "ec": c["ec"], "sc": c["sc"], "rx": c["rx"]}
 
     return folder, item(ctx), (item(ctx_live) if ctx_live is not None else None)
 

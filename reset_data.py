@@ -15,7 +15,7 @@ from db import get_db
 
 # Таблицы, которые очищаются при полной очистке (всё, что можно перечитать из Discord).
 # users НЕ очищается: там ники авторов действий из журнала аудита.
-WIPE = ["messages", "mentions", "emoji", "emoji_info", "reactions",
+WIPE = ["messages", "mentions", "emoji", "emoji_info", "stickers", "sticker_info", "reactions",
         "reaction_users", "channels", "sync_runs"]
 
 def backup() -> str:

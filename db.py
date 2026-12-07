@@ -67,6 +67,22 @@ CREATE TABLE IF NOT EXISTS emoji_info (
     PRIMARY KEY (guild_id, key)
 );
 
+CREATE TABLE IF NOT EXISTS stickers (
+    message_id INTEGER NOT NULL,
+    key        TEXT NOT NULL,           -- "s:<id>"
+    only       INTEGER NOT NULL,        -- у сообщения нет текста
+    PRIMARY KEY (message_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS sticker_info (
+    guild_id INTEGER NOT NULL,
+    key      TEXT NOT NULL,
+    name     TEXT,
+    format   TEXT,                      -- png / apng / gif / lottie
+    external INTEGER NOT NULL,          -- 0 свой, 1 чужого сервера, 2 стандартный Discord
+    PRIMARY KEY (guild_id, key)
+);
+
 CREATE TABLE IF NOT EXISTS reactions (
     message_id INTEGER NOT NULL,
     key        TEXT NOT NULL,
@@ -191,6 +207,38 @@ CREATE TABLE IF NOT EXISTS channel_snapshot (
     gone_ts       INTEGER,                    -- когда бот заметил, что канала нет (приблизительно)
     seen_ts       INTEGER,                    -- когда запись последний раз подтверждена
     PRIMARY KEY (guild_id, channel_id)
+);
+
+-- Каталог: все эмодзи и стикеры сервера (снимок). present=0 - уже удалён.
+CREATE TABLE IF NOT EXISTS emoji_snapshot (
+    guild_id   INTEGER NOT NULL,
+    emoji_id   INTEGER NOT NULL,
+    name       TEXT,
+    animated   INTEGER,
+    managed    INTEGER,
+    available  INTEGER,
+    created_ts INTEGER,
+    author_id  INTEGER,
+    present    INTEGER NOT NULL DEFAULT 1,
+    gone_ts    INTEGER,
+    seen_ts    INTEGER,
+    PRIMARY KEY (guild_id, emoji_id)
+);
+
+CREATE TABLE IF NOT EXISTS sticker_snapshot (
+    guild_id    INTEGER NOT NULL,
+    sticker_id  INTEGER NOT NULL,
+    name        TEXT,
+    description TEXT,
+    related     TEXT,
+    format      TEXT,
+    available   INTEGER,
+    created_ts  INTEGER,
+    author_id   INTEGER,
+    present     INTEGER NOT NULL DEFAULT 1,
+    gone_ts     INTEGER,
+    seen_ts     INTEGER,
+    PRIMARY KEY (guild_id, sticker_id)
 );
 """
 

@@ -18,6 +18,12 @@ REPLY_COLS = ["src", "dst", "n"]
 EMOJI_USER_COLS = ["uid", "key", "only", "n"]
 EMOJI_INFO_COLS = ["key", "name", "animated", "external"]
 EMOJI_DAY_COLS = ["uid", "date", "n"]
+STICKER_USER_COLS = ["uid", "key", "only", "n"]
+STICKER_INFO_COLS = ["key", "name", "format", "external"]      # external: 0 свой, 1 чужого сервера, 2 стандартный
+EMOJI_CAT_COLS = ["server", "key", "name", "animated", "managed", "available", "created", "author",
+                  "present", "gone"]
+STICKER_CAT_COLS = ["server", "key", "name", "description", "related", "format", "available", "created",
+                    "author", "present", "gone"]
 REACTION_COLS = ["uid", "key", "n"]
 REACTION_MSG_COLS = ["uid", "n"]
 AUDIT_USER_COLS = ["uid", "name", "action", "count", "units"]
@@ -79,6 +85,15 @@ class Dataset:
     emoji_user: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=EMOJI_USER_COLS))
     emoji_info: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=EMOJI_INFO_COLS))
     emoji_days: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=EMOJI_DAY_COLS))
+    # Стикеры
+    has_stickers: bool = False
+    sticker_user: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=STICKER_USER_COLS))
+    sticker_info: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=STICKER_INFO_COLS))
+    # Каталоги: все эмодзи и стикеры сервера (снимок)
+    has_emoji_catalog: bool = False
+    emoji_catalog: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=EMOJI_CAT_COLS))
+    has_sticker_catalog: bool = False
+    sticker_catalog: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=STICKER_CAT_COLS))
     # Реакции
     has_reactions: bool = False
     reactions_full: bool = False     # True — известно, кто ставил реакции

@@ -47,3 +47,10 @@ def fetch_emoji(emoji_id: str, timeout: float = 8.0) -> Optional[str]:
     if not eid.isdigit():
         return None
     return _download(f"https://cdn.discordapp.com/emojis/{eid}.png?size=48", timeout)
+
+def fetch_sticker(sticker_id, timeout: float = 8.0) -> Optional[str]:
+    """Картинка стикера по ID (статичный png 96 px). Для Lottie-стикеров картинки нет."""
+    sid = str(sticker_id).strip()
+    if not sid.isdigit():
+        return None
+    return _download(f"https://cdn.discordapp.com/stickers/{sid}.png?size=96", timeout)

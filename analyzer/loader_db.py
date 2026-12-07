@@ -18,7 +18,8 @@ from dataset import (
     ADMIN_EVENT_COLS, AUDIT_ACTION_COLS, AUDIT_DAY_COLS, AUDIT_USER_COLS, CHANNEL_COLS, DAILY_COLS,
     EMOJI_DAY_COLS, EMOJI_INFO_COLS, EMOJI_USER_COLS, HEAT_COLS, HEAT_TOTAL_COLS, MEMBER_ROLE_COLS,
     PRESENCE_COLS, REACTION_COLS, REACTION_MSG_COLS, REPLY_COLS, ROLE_COLS, SERVER_COLS, STAFF_COLS,
-    USER_COLS, Dataset, LoaderError, SyncInfo,
+    USER_COLS, Dataset, LoaderError, SyncInfo, STICKER_USER_COLS, STICKER_INFO_COLS, EMOJI_CAT_COLS,
+    STICKER_CAT_COLS
 )
 from rules import build_identity, build_rules, build_spam_rules
 
@@ -64,6 +65,9 @@ def _spam_mask(df: pd.DataFrame, spam: dict) -> pd.Series:
 
 def _ts_date(v) -> Optional[date]:
     return None if pd.isna(v) else datetime.fromtimestamp(int(v), TZ).date()
+
+def _int(v, default: int = 0) -> int:
+    return default if v is None or pd.isna(v) else int(v)
 
 def _period_text(label: str, s: date, e: date) -> str:
     rng = f"{s.strftime(DATE_FMT)} — {e.strftime(DATE_FMT)}"
@@ -251,6 +255,26 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
         warnings.append("Текст сообщений в базе отсутствует (проверьте Message Content Intent): "
                         "данные по эмодзи пустые, раздел скрыт.")
 
+    # ---- стикеры ----
+    sticker_user, sticker_info = _empty(STICKER_USER_COLS), _empty(STICKER_INFO_COLS)
+    if _has_table(db, "stickers"):
+        sq = _q(db, "SELECT m.author_id, m.channel_id, m.day, m.hour, s.key, s.only FROM stickers s "
+                    "JOIN messages m ON m.message_id = s.message_id "
+                    "WHERE m.guild_id=? AND m.day >= ? AND m.day <= ?", (gid, mid, hi))
+        sq = sq[~sq["channel_id"].isin(drop) & ~sq["author_id"].isin(ign)].copy()
+        sq["uid"] = _canon(sq["author_id"], ident)
+        sm_st = _spam_mask(sq, spam)
+        spam_filtered += int(sm_st.sum())
+        sq = sq[~sm_st]
+        if len(sq):
+            sticker_user = sq.groupby(["uid", "key", "only"]).size().reset_index(name="n")
+            sticker_user["uid"] = sticker_user["uid"].astype(str)
+            sticker_user = sticker_user[STICKER_USER_COLS]
+        si = _q(db, "SELECT key, name, format, external FROM sticker_info WHERE guild_id=?", (gid,))
+        if len(si):
+            si["name"], si["format"] = si["name"].fillna(""), si["format"].fillna("")
+            sticker_info = si[STICKER_INFO_COLS]
+
     # ---- реакции ----
     has_rx = (db.execute("SELECT 1 FROM reactions r JOIN messages m ON m.message_id=r.message_id "
                          "WHERE m.guild_id=? LIMIT 1", (gid,)).fetchone() is not None
@@ -403,6 +427,35 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
         if rows:
             role_table = pd.DataFrame(rows, columns=ROLE_COLS)
 
+    # ---- каталоги: все эмодзи и стикеры сервера ----
+    def creator(v) -> str:
+        if v is None or pd.isna(v) or int(v) in ident.ignored:
+            return ""
+        return person(int(v))
+
+    emoji_catalog, sticker_catalog = _empty(EMOJI_CAT_COLS), _empty(STICKER_CAT_COLS)
+    if _has_table(db, "emoji_snapshot"):
+        rows = [(title, f"c:{int(r.emoji_id)}", r.name or "", _int(r.animated), _int(r.managed),
+                 _int(r.available, 1), _ts_date(r.created_ts), creator(r.author_id),
+                 _int(r.present, 1), _ts_date(r.gone_ts))
+                for r in _q(db, "SELECT emoji_id, name, animated, managed, available, created_ts, author_id, "
+                                "present, gone_ts FROM emoji_snapshot WHERE guild_id=?", (gid,)).itertuples()]
+        if rows:
+            emoji_catalog = pd.DataFrame(rows, columns=EMOJI_CAT_COLS)
+    if _has_table(db, "sticker_snapshot"):
+        rows = [(title, f"s:{int(r.sticker_id)}", r.name or "", r.description or "", r.related or "",
+                 r.format or "", _int(r.available, 1), _ts_date(r.created_ts), creator(r.author_id),
+                 _int(r.present, 1), _ts_date(r.gone_ts))
+                for r in _q(db, "SELECT sticker_id, name, description, related, format, available, created_ts, "
+                                "author_id, present, gone_ts FROM sticker_snapshot WHERE guild_id=?",
+                            (gid,)).itertuples()]
+        if rows:
+            sticker_catalog = pd.DataFrame(rows, columns=STICKER_CAT_COLS)
+    if _meta(db, f"expressions_snapshot_ts:{gid}") is None:
+        warnings.append("Снимок эмодзи и стикеров сервера ещё не сохранён в базе: список эмодзи сервера "
+                        "недоступен. Выполните -sync.")
+    has_stickers = len(sticker_info) > 0 or len(sticker_catalog) > 0
+
     # ---- журнал аудита ----
     audit = _load_audit(db, gid, s, e, ident, info, names, person, notes, warnings, sync)
 
@@ -442,6 +495,9 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
         reply_pairs=reply_pairs, reply_unresolved=unresolved, reply_self_or_bot=self_or_bot,
         mention_pairs=mention_pairs, address_pairs=address_pairs,
         has_emoji=has_emoji, emoji_user=emoji_user, emoji_info=emoji_info, emoji_days=emoji_days,
+        has_stickers=has_stickers, sticker_user=sticker_user, sticker_info=sticker_info,
+        has_emoji_catalog=len(emoji_catalog) > 0, emoji_catalog=emoji_catalog,
+        has_sticker_catalog=len(sticker_catalog) > 0, sticker_catalog=sticker_catalog,
         has_reactions=has_rx, reactions_full=full and has_rx, reaction_recv=r_recv, reaction_given=r_given,
         reaction_msgs=r_msgs, reaction_pairs=r_pairs, reaction_names=r_names,
         reaction_self_or_bot=r_self_bot, reaction_unattributed=r_unattr,
@@ -569,6 +625,11 @@ def _merge(items: list, label: str, path: Path) -> Dataset:
     if len(einfo):
         einfo = einfo.sort_values("external", kind="stable").drop_duplicates("key")[EMOJI_INFO_COLS]
 
+    sinfo = pd.concat([d.sticker_info for d in items if len(d.sticker_info)], ignore_index=True) \
+        if any(len(d.sticker_info) for d in items) else _empty(STICKER_INFO_COLS)
+    if len(sinfo):
+        sinfo = sinfo.sort_values("external", kind="stable").drop_duplicates("key")[STICKER_INFO_COLS]
+
     au = [d.audit_users for d in items if len(d.audit_users)]
     audit_users = (pd.concat(au, ignore_index=True).groupby(["uid", "action"], as_index=False)
                    .agg(name=("name", "first"), count=("count", "sum"), units=("units", "sum"))[AUDIT_USER_COLS]
@@ -621,6 +682,13 @@ def _merge(items: list, label: str, path: Path) -> Dataset:
         has_emoji=any(d.has_emoji for d in items),
         emoji_user=_sum(cat("emoji_user"), ["uid", "key", "only"], EMOJI_USER_COLS),
         emoji_info=einfo, emoji_days=_sum(cat("emoji_days"), ["uid", "date"], EMOJI_DAY_COLS, "date"),
+        has_stickers=any(d.has_stickers for d in items),
+        sticker_user=_sum(cat("sticker_user"), ["uid", "key", "only"], STICKER_USER_COLS),
+        sticker_info=sinfo,
+        has_emoji_catalog=any(d.has_emoji_catalog for d in items),
+        emoji_catalog=frames("emoji_catalog", EMOJI_CAT_COLS),
+        has_sticker_catalog=any(d.has_sticker_catalog for d in items),
+        sticker_catalog=frames("sticker_catalog", STICKER_CAT_COLS),
         has_reactions=bool(rx_any), reactions_full=bool(rx_any) and all(d.reactions_full for d in rx_any),
         reaction_recv=_sum(cat("reaction_recv"), ["uid", "key"], REACTION_COLS),
         reaction_given=_sum(cat("reaction_given"), ["uid", "key"], REACTION_COLS),

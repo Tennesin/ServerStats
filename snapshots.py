@@ -259,8 +259,66 @@ async def _save_channels(guild: discord.Guild):
     set_meta(db, f"channels_snapshot_ts:{gid}", now)
     log.info("[%s] снимок каналов сохранён: живых %d, удалённых отмечено %d", guild.name, len(rows), len(gone))
 
+# ---------- Каталог: все эмодзи и стикеры сервера ----------
+
+def _mark_gone(db, gid: int, table: str, id_col: str, live_ids: set, now: int):
+    """Записи, которых больше нет в Discord, помечаются удалёнными (строка остаётся)."""
+    old = [r[0] for r in db.execute(f"SELECT {id_col} FROM {table} WHERE guild_id=? AND present=1", (gid,))]
+    db.executemany(
+        f"UPDATE {table} SET present=0, gone_ts=COALESCE(gone_ts, ?), seen_ts=? "
+        f"WHERE guild_id=? AND {id_col}=?",
+        [(now, now, gid, x) for x in old if x not in live_ids])
+
+async def _save_expressions(guild: discord.Guild):
+    """Снимок всех эмодзи и стикеров сервера (в том числе тех, которыми никто не пользовался)."""
+    db = get_db()
+    gid = guild.id
+    now = int(time.time())
+
+    # None - узнать не удалось (тогда ничего не помечаем удалённым)
+    try:
+        emojis = list(await guild.fetch_emojis())
+    except discord.HTTPException:
+        emojis = list(guild.emojis) or None
+    try:
+        stickers = list(await guild.fetch_stickers())
+    except discord.HTTPException:
+        stickers = list(guild.stickers) or None
+
+    def author(obj):
+        return getattr(getattr(obj, "user", None), "id", None)
+
+    e_rows = None
+    if emojis is not None:
+        e_rows = [(gid, e.id, e.name, int(e.animated), int(e.managed), int(e.available),
+                   int(e.created_at.timestamp()), author(e), 1, None, now) for e in emojis]
+    s_rows = None
+    if stickers is not None:
+        s_rows = [(gid, s.id, s.name, s.description or "", str(s.emoji or ""),
+                   str(getattr(s.format, "name", s.format)), int(s.available),
+                   int(s.created_at.timestamp()), author(s), 1, None, now) for s in stickers]
+
+    with db:                                                   # одна транзакция
+        if e_rows is not None:
+            db.executemany(
+                "INSERT OR REPLACE INTO emoji_snapshot (guild_id, emoji_id, name, animated, managed, "
+                "available, created_ts, author_id, present, gone_ts, seen_ts) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)", e_rows)
+            _mark_gone(db, gid, "emoji_snapshot", "emoji_id", {r[1] for r in e_rows}, now)
+        if s_rows is not None:
+            db.executemany(
+                "INSERT OR REPLACE INTO sticker_snapshot (guild_id, sticker_id, name, description, related, "
+                "format, available, created_ts, author_id, present, gone_ts, seen_ts) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", s_rows)
+            _mark_gone(db, gid, "sticker_snapshot", "sticker_id", {r[1] for r in s_rows}, now)
+
+    if e_rows is not None or s_rows is not None:
+        set_meta(db, f"expressions_snapshot_ts:{gid}", now)
+    log.info("[%s] снимок эмодзи и стикеров сохранён: эмодзи %s, стикеров %s", guild.name,
+             "?" if e_rows is None else len(e_rows), "?" if s_rows is None else len(s_rows))
+
 async def save_snapshots(guild: discord.Guild, state) -> None:
-    """Вызывается после синхронизации. Любой сбой только пишется в примечания, синхронизацию не ломает."""
+    """Вызывается после синхронизации."""
     try:
         await _save(guild)
     except Exception:
@@ -272,3 +330,8 @@ async def save_snapshots(guild: discord.Guild, state) -> None:
     except Exception:
         log.exception("[%s] Не удалось сохранить снимок каналов", guild.name)
         state.notes.append("Снимок каналов не сохранён (подробности в консоли бота).")
+    try:
+        await _save_expressions(guild)
+    except Exception:
+        log.exception("[%s] Не удалось сохранить снимок эмодзи и стикеров", guild.name)
+        state.notes.append("Снимок эмодзи и стикеров не сохранён (подробности в консоли бота).")

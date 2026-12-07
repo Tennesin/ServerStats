@@ -44,3 +44,18 @@ def label_text(key: str, info: dict) -> str:
         name, _anim, ext = info.get(key, ("", 0, 0))
         return f":{name or key[2:]}:" + (" (внешний)" if ext else "")
     return display_unicode(key[2:])
+
+ORIGIN_MARK = {0: "", 1: " (внешний)", 2: " (стандартный)"}
+ORIGIN_NAME = {0: "свой", 1: "внешний", 2: "стандартный"}
+
+def sticker_info_map(df) -> dict:
+    """Таблица sticker_info -> {ключ: (имя, формат, происхождение)}."""
+    if df is None or len(df) == 0:
+        return {}
+    return {str(k): (str(n or ""), str(f or ""), int(e))
+            for k, n, f, e in zip(df["key"], df["name"], df["format"], df["external"])}
+
+def sticker_label(key: str, info: dict) -> str:
+    """Текстовая подпись стикера для xlsx и таблиц."""
+    name, _fmt, origin = info.get(key, ("", "", 1))
+    return f"«{name or key[2:]}»" + ORIGIN_MARK.get(origin, "")

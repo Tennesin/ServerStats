@@ -6,7 +6,7 @@ import pandas as pd
 from loader import Dataset
 
 from config import CHANNEL_GONE_MARK
-from emoji_tools import info_map, label_text
+from emoji_tools import info_map, label_text, sticker_info_map, sticker_label
 
 LEVELS = ["низкая", "средняя", "высокая"]
 NIGHT_HOURS = 6            # ночь: часы 0..5
@@ -712,6 +712,217 @@ def emoji_server_metrics(ds: Dataset, um: pd.DataFrame, sm: dict = None) -> dict
         out["lovers"] = cand.sort_values(["emoji_per_msg", "messages"],
                                          ascending=[False, False]).head(EMOJI_LOVERS_TOP)
     return out
+
+# ---------- Стикеры ----------
+
+STICKER_MIN_MSGS = 20        # меньше сообщений - человек не попадает в «любителей стикеров»
+STICKER_TOP = 15
+STICKER_LOVERS_TOP = 10
+
+def sticker_user_metrics(ds: Dataset, um: pd.DataFrame) -> pd.DataFrame:
+    """Личные метрики стикеров с тем же индексом, что у um. Нет данных - колонки пустые."""
+    cols = ["st_uses", "st_distinct", "st_only_msgs", "st_only_share", "st_per_msg", "st_top_share"]
+    out = pd.DataFrame(index=um.index)
+    for c in cols:
+        out[c] = np.nan
+    out["st_top_key"] = ""
+    out["st_top_label"] = ""
+    if um.empty or not getattr(ds, "has_stickers", False):
+        return out
+
+    n = um["messages"].astype(float)
+    su = ds.sticker_user
+    info = sticker_info_map(ds.sticker_info)
+    uses = su.groupby("uid")["n"].sum() if len(su) else pd.Series(dtype=float)
+    distinct = su.groupby("uid")["key"].nunique() if len(su) else pd.Series(dtype=float)
+    only = su[su["only"] == 1].groupby("uid")["n"].sum() if len(su) else pd.Series(dtype=float)
+
+    out["st_uses"] = uses.reindex(um.index).fillna(0)
+    out["st_distinct"] = distinct.reindex(um.index).fillna(0)
+    om = np.minimum(only.reindex(um.index).fillna(0), n)
+    out["st_only_msgs"] = om
+    out["st_only_share"] = om / n.where(n > 0)
+    out["st_per_msg"] = out["st_uses"] / n.where(n > 0)
+    if len(su):
+        top = (su.groupby(["uid", "key"], as_index=False)["n"].sum()
+                 .sort_values(["uid", "n", "key"], ascending=[True, False, True])
+                 .drop_duplicates("uid").set_index("uid"))
+        keys = top["key"].reindex(um.index).fillna("")
+        out["st_top_key"] = keys.values
+        out["st_top_share"] = (top["n"] / uses).reindex(um.index).values
+        out["st_top_label"] = [sticker_label(k, info) if k else "" for k in keys.values]
+    return out
+
+def sticker_server_metrics(ds: Dataset, um: pd.DataFrame, sm: dict = None) -> dict:
+    """Метрики стикеров по серверу. {'available': False} - стикеров нет в данных, раздел скрывается."""
+    if not getattr(ds, "has_stickers", False):
+        return {"available": False}
+
+    su, info = ds.sticker_user, sticker_info_map(ds.sticker_info)
+    total_msgs = int(ds.total_messages)
+    uses_total = int(su["n"].sum()) if len(su) else 0
+    only_msgs = int(su.loc[su["only"] == 1, "n"].sum()) if len(su) else 0
+    only_msgs = min(only_msgs, total_msgs)
+
+    notes = [
+        "«без текста» - у сообщения со стикером нет текста (аналог «только эмодзи»)",
+        "один и тот же стикер в одном сообщении засчитывается один раз",
+        "«внешний» - стикер другого сервера; «стандартный» - стикер из наборов Discord; «свой» - стикер "
+        "из списка стикеров этого сервера",
+        "стикеры собираются при синхронизации: сообщения, прочитанные до появления этой функции, стикеров "
+        "не содержат (для старой истории выполните reset_data.py marks, затем -sync all --reactions off)",
+    ]
+    if uses_total == 0 and total_msgs >= 100:
+        notes.append("стикеров в сообщениях за период не найдено")
+    rel = make_rel(_lvl(total_msgs, 300, 2000), notes)
+    if sm and not sm.get("empty"):
+        rel = _cap(rel, LEVELS.index(sm["reliability"]["level"]))
+
+    out = {
+        "available": True, "empty": uses_total == 0, "rel": rel,
+        "messages": total_msgs, "uses": uses_total,
+        "only_msgs": only_msgs, "only_share": (only_msgs / total_msgs) if total_msgs else 0.0,
+        "distinct": 0, "categories": [], "table": None,
+        "top": None, "top_own": None, "top_ext": None, "top_std": None, "top_users": None,
+        "users_with": 0, "users_with_share": 0.0, "lovers": None,
+    }
+    if "st_uses" in um.columns and len(um):
+        out["users_with"] = int((um["st_uses"] > 0).sum())
+        out["users_with_share"] = out["users_with"] / len(um)
+    if uses_total == 0:
+        return out
+
+    g = su.groupby("key").agg(uses=("n", "sum"), users=("uid", "nunique"))
+    only_uses = su[su["only"] == 1].groupby("key")["n"].sum()
+    g["only_uses"] = only_uses.reindex(g.index).fillna(0).astype(int)
+    g["origin"] = [info.get(k, ("", "", 1))[2] for k in g.index]
+    g["share"] = g["uses"] / uses_total
+    g = g.sort_values(["uses", "users"], ascending=[False, False], kind="stable")
+
+    parts = [("Свои (стикеры сервера)", g[g["origin"] == 0]),
+             ("Внешние (чужие серверы)", g[g["origin"] == 1]),
+             ("Стандартные (Discord)", g[g["origin"] == 2])]
+    out["categories"] = [(name, len(p), int(p["uses"].sum()), float(p["uses"].sum()) / uses_total)
+                         for name, p in parts]
+    out["distinct"] = len(g)
+    out["table"] = g
+    out["top"] = g.head(STICKER_TOP)
+    out["top_own"] = g[g["origin"] == 0].head(10)
+    out["top_ext"] = g[g["origin"] == 1].head(10)
+    out["top_std"] = g[g["origin"] == 2].head(10)
+    out["top_users"] = g.sort_values(["users", "uses"], ascending=[False, False],
+                                     kind="stable").head(STICKER_TOP)
+    if "st_per_msg" in um.columns and len(um):
+        cand = um[(um["messages"] >= STICKER_MIN_MSGS) & (um["st_uses"] > 0)]
+        out["lovers"] = cand.sort_values(["st_per_msg", "messages"],
+                                         ascending=[False, False]).head(STICKER_LOVERS_TOP)
+    return out
+
+# ---------- Каталог: все эмодзи и стикеры сервера ----------
+
+def _conc(values: pd.Series) -> dict:
+    """Концентрация использований по набору эмодзи (нули входят в расчёт)."""
+    v = np.sort(values.values.astype(float))[::-1]
+    total = float(v.sum())
+    out = {"total": int(total), "gini": gini(v) if len(v) else 0.0,
+           "top1": _top_share(v, 1, total), "top3": _top_share(v, 3, total),
+           "top5": _top_share(v, 5, total), "for50": None, "for80": None}
+    if total > 0:
+        cum = np.cumsum(v)
+        out["for50"] = int(np.searchsorted(cum, 0.5 * total, side="left") + 1)
+        out["for80"] = int(np.searchsorted(cum, 0.8 * total, side="left") + 1)
+    return out
+
+def _catalog_blocks(ds: Dataset, cat: pd.DataFrame, usage: pd.DataFrame, kind: str) -> list:
+    """По блоку на каждый сервер. usage: индекс - ключ, колонки text / rx / users."""
+    a, b = ds.window
+    blocks = []
+    for server, part in cat.groupby("server", sort=False):
+        t = part.set_index("key").join(usage, how="left")
+        for c in ("text", "rx", "users"):
+            t[c] = t[c].fillna(0).astype(int)
+        t["total"] = t["text"] + t["rx"]
+        live, gone = t[t["present"] == 1], t[t["present"] == 0]
+        denom = int(live["total"].sum())
+        t["share"] = np.where((t["present"] == 1) & (denom > 0), t["total"] / max(denom, 1), np.nan)
+        t["status"] = np.where(t["present"] == 1, "есть", "удалён")
+        shown = t[(t["present"] == 1) | (t["total"] > 0)].sort_values(
+            ["present", "total", "users"], ascending=[False, False, False], kind="stable")
+        unused = live[live["total"] == 0]
+        new = sum(1 for d in live["created"] if d is not None and not pd.isna(d) and a and b and a <= d <= b)
+
+        if kind == "emoji":
+            extra = {"animated": int(live["animated"].sum()), "static": int((live["animated"] == 0).sum()),
+                     "managed": int(live["managed"].sum())}
+        else:
+            vc = live["format"].replace("", "?").value_counts()
+            extra = {"formats": {str(k): int(v) for k, v in vc.items()}}
+
+        blocks.append({
+            "server": server, "count": len(live), "gone": len(gone),
+            "gone_used": int((gone["total"] > 0).sum()),
+            "used": int((live["total"] > 0).sum()), "unused": len(unused),
+            "unused_share": (len(unused) / len(live)) if len(live) else 0.0,
+            "uses": denom, "text": int(live["text"].sum()), "rx": int(live["rx"].sum()),
+            "conc": _conc(live["total"]), "new": new, "extra": extra,
+            "table": shown, "unused_keys": list(unused.index),
+        })
+    return blocks
+
+def _catalog_rel(ds: Dataset, notes: list, sm: dict = None) -> dict:
+    rel = make_rel(_lvl(ds.total_messages, 300, 2000), notes)
+    if sm and not sm.get("empty"):
+        rel = _cap(rel, LEVELS.index(sm["reliability"]["level"]))
+    return rel
+
+def emoji_catalog_metrics(ds: Dataset, sm: dict = None) -> dict:
+    """Все эмодзи сервера: использования, «мёртвые», концентрация. {'available': False} - снимка нет."""
+    if not getattr(ds, "has_emoji_catalog", False):
+        return {"available": False}
+    eu = ds.emoji_user
+    t_text = eu.groupby("key")["n"].sum() if len(eu) else pd.Series(dtype=float)
+    t_users = eu.groupby("key")["uid"].nunique() if len(eu) else pd.Series(dtype=float)
+    has_rx = getattr(ds, "has_reactions", False) and len(ds.reaction_recv)
+    t_rx = ds.reaction_recv.groupby("key")["n"].sum() if has_rx else pd.Series(dtype=float)
+    usage = pd.DataFrame({"text": t_text, "rx": t_rx, "users": t_users}).fillna(0)
+
+    own_keys = set(ds.emoji_catalog["key"])
+    text_total = int(eu["n"].sum()) if len(eu) else 0
+    custom_total = int(eu.loc[eu["key"].str.startswith("c:"), "n"].sum()) if len(eu) else 0
+    own_total = int(eu.loc[eu["key"].isin(own_keys), "n"].sum()) if len(eu) else 0
+
+    notes = [
+        "список - снимок эмодзи сервера на момент последней синхронизации; эмодзи, созданные позже, "
+        "в нём появятся после следующего -sync",
+        "«удалён» - эмодзи был в прошлом снимке, а сейчас его на сервере нет; такие эмодзи в расчёт "
+        "концентрации не входят, а в таблице показаны, только если ими пользовались в периоде",
+        "использования - за период: в тексте сообщений (один эмодзи в сообщении - один раз) и в реакциях "
+        "под сообщениями; «Людей» считается по тексту",
+        "«не использовался» значит «не использовался в периоде», а не «никогда»",
+    ]
+    if getattr(ds, "has_reactions", False) and not getattr(ds, "reactions_full", False):
+        notes.append("реакции в режиме «счётчики»: в числа входят реакции ботов и самореакции")
+    return {"available": True, "rel": _catalog_rel(ds, notes, sm),
+            "blocks": _catalog_blocks(ds, ds.emoji_catalog, usage, "emoji"),
+            "text_total": text_total, "custom_total": custom_total, "own_total": own_total}
+
+def sticker_catalog_metrics(ds: Dataset, sm: dict = None) -> dict:
+    """Все стикеры сервера: использования, «мёртвые», концентрация."""
+    if not getattr(ds, "has_sticker_catalog", False):
+        return {"available": False}
+    su = ds.sticker_user
+    usage = pd.DataFrame({"text": su.groupby("key")["n"].sum() if len(su) else pd.Series(dtype=float),
+                          "users": su.groupby("key")["uid"].nunique() if len(su) else pd.Series(dtype=float)}
+                         ).fillna(0)
+    usage["rx"] = 0
+    notes = [
+        "список - снимок стикеров сервера на момент последней синхронизации",
+        "«удалён» - стикер был в прошлом снимке, а сейчас его на сервере нет",
+        "«не использовался» значит «не использовался в периоде»; стикеры собираются с момента появления "
+        "этой функции (для старой истории нужен reset_data.py marks и -sync)",
+    ]
+    return {"available": True, "rel": _catalog_rel(ds, notes, sm),
+            "blocks": _catalog_blocks(ds, ds.sticker_catalog, usage, "sticker")}
 
 # ---------- Реакции ----------
 
