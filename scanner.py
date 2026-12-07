@@ -70,6 +70,7 @@ class ScanParams:
     reactions: str = "counts"  # реакции: "off" / "counts" (счётчики) / "full" (с авторами реакций)
     sync: bool = True          # False — не обращаться к Discord за сообщениями, собрать отчёт только из базы
     live: bool = False         # True — читать Discord напрямую, без базы данных (как раньше)
+    rewind_days: Optional[int] = None  # -sync: начать чтение с (водяной знак канала - N дней)
 
     @property
     def prev_range(self) -> Optional[tuple[date, date]]:
@@ -945,6 +946,7 @@ async def store_message(b: Batch, m: discord.Message, ch, guild: discord.Guild, 
         full = params.reactions == "full"
         if m.reactions:
             state.reaction_msgs += 1
+        merged: dict = {}          # ключ -> [count, fetched]; варианты одного эмодзи (оттенки кожи) сливаются
         for reaction in m.reactions:
             if state.cancelled:
                 break
@@ -973,6 +975,10 @@ async def store_message(b: Batch, m: discord.Message, ch, guild: discord.Guild, 
                         state.reaction_errors += 1
                         log.warning("Не удалось прочитать авторов реакции под сообщением %s: %s", m.id, e)
                     state.reaction_requests += max(1, -(-fetched // 100))
+            slot = merged.setdefault(key, [0, 0])
+            slot[0] += count
+            slot[1] += fetched
+        for key, (count, fetched) in merged.items():
             b.reactions.append((m.id, key, count, fetched))
 
     b.messages.append((m.id, guild.id, ch.id, author.id, ts, local.date().isoformat(),
@@ -987,15 +993,25 @@ async def sync_channel(db, guild: discord.Guild, ch, params: ScanParams, state: 
     floor_id = discord.utils.time_snowflake(
         datetime.combine(guild_start_date(guild), dtime.min, tzinfo=TZ))
     refresh_id = discord.utils.time_snowflake(datetime.now(TZ) - timedelta(days=REACTION_REFRESH_DAYS))
-    # читаем с водяного знака; при включённых реакциях захватываем «свежее окно» для обновления реакций
-    if wm and refresh:
+    rewind = params.rewind_days if (params.rewind_days and wm) else None
+
+    if rewind:
+        # от водяного знака канала отступаем на N дней назад
+        wm_time = discord.utils.snowflake_time(wm)
+        after_id = max(floor_id, discord.utils.time_snowflake(wm_time - timedelta(days=rewind)))
+    elif wm and refresh:
+        # читаем с водяного знака; при включённых реакциях захватываем «свежее окно» для обновления реакций
         after_id = max(floor_id, min(wm, refresh_id))
     else:
         after_id = max(floor_id, wm)
 
-    # Быстрый пропуск: в канале нет ничего нового и свежего окна тоже
+    # Быстрый пропуск: в канале нет ничего, что нужно читать
     last = getattr(ch, "last_message_id", None)
-    if last and last <= wm and (not refresh or last < refresh_id):
+    if rewind:
+        nothing = bool(last) and last <= after_id
+    else:
+        nothing = bool(last) and last <= wm and (not refresh or last < refresh_id)
+    if nothing:
         state.inactive += 1
         state.channels_done += 1
         return
@@ -1426,12 +1442,12 @@ async def scan_guild(guild: discord.Guild, params: ScanParams, bot_user_id: int,
             await progress_task
 
 async def sync_only(guild: discord.Guild, reactions: str, bot_user_id: int,
-                    state: ScanState, status_msg: Optional[discord.Message] = None):
-    """Только дочитывает новое из Discord в базу (сообщения, реакции, журнал аудита).
-    Отчёты не строятся, файлы не создаются. Регистрацией в `running` управляет вызывающий."""
+                    state: ScanState, status_msg: Optional[discord.Message] = None,
+                    rewind: Optional[int] = None):
+    """Только дочитывает новое из Discord в базу."""
     params = ScanParams(
         start_date=None, end_date=None, user=None, channel=None,
-        sort_key="count", reactions=reactions,
+        sort_key="count", reactions=reactions, rewind_days=rewind,
     )
     progress_task = asyncio.create_task(progress_loop(state, status_msg))
     try:

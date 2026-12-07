@@ -87,10 +87,11 @@ def parse_cli_stats(args: list[str]):
     return ids, all_guilds, params
 
 def parse_cli_sync(args: list[str]):
-    """Возвращает (ids, all_guilds, reactions). Бросает ValueError."""
+    """Возвращает (ids, all_guilds, reactions, rewind_days). Бросает ValueError."""
     ids: list[int] = []
     all_guilds = False
     reactions = "counts"
+    rewind = None
     it = iter(args)
     for a in it:
         if a == "--reactions":
@@ -98,6 +99,15 @@ def parse_cli_sync(args: list[str]):
             if val is None:
                 raise ValueError("У параметра --reactions нет значения")
             reactions = val.strip().lower()
+            continue
+        if a == "--rewind":
+            val = next(it, None)
+            if val is None:
+                raise ValueError("У параметра --rewind нет значения (число дней, например 3 или 3d)")
+            val = val.strip().lower().rstrip("d")
+            if not val.isdigit() or int(val) < 1:
+                raise ValueError("--rewind: целое число дней не меньше 1, например 3 или 3d")
+            rewind = int(val)
             continue
         if a.startswith("--"):
             raise ValueError(f"Неизвестный параметр: {a}")
@@ -111,9 +121,10 @@ def parse_cli_sync(args: list[str]):
                 raise ValueError(f"Не понял аргумент: {tok}")
     if reactions not in REACTION_LABELS:
         raise ValueError(f"--reactions: одно из {', '.join(REACTION_LABELS)}")
-    return ids, all_guilds, reactions
+    return ids, all_guilds, reactions, rewind
 
-async def run_sync_batch(bot: discord.Client, guilds: list[discord.Guild], reactions: str):
+async def run_sync_batch(bot: discord.Client, guilds: list[discord.Guild], reactions: str,
+                         rewind: Optional[int] = None):
     _cli["busy"], _cli["cancel"] = True, False
     started = time.monotonic()
     try:
@@ -127,7 +138,7 @@ async def run_sync_batch(bot: discord.Client, guilds: list[discord.Guild], react
             state = ScanState(title=g.name)
             running[g.id] = state
             try:
-                await sync_only(g, reactions, bot.user.id, state)
+                await sync_only(g, reactions, bot.user.id, state, rewind=rewind)
             finally:
                 state.done = True
                 running.pop(g.id, None)
@@ -452,7 +463,7 @@ async def handle_console_line(bot: discord.Client, line: str):
             print("Пакетная операция уже идёт. Дождитесь окончания или введите -cancel.", flush=True)
             return
         try:
-            ids, all_guilds, reactions = parse_cli_sync(args)
+            ids, all_guilds, reactions, rewind = parse_cli_sync(args)
         except ValueError as e:
             print(f"Ошибка: {e}", flush=True)
             return
@@ -472,7 +483,7 @@ async def handle_console_line(bot: discord.Client, line: str):
         if not guilds:
             print("Не указано ни одного доступного сервера. Пример: -sync all", flush=True)
             return
-        task = asyncio.create_task(run_sync_batch(bot, guilds, reactions))
+        task = asyncio.create_task(run_sync_batch(bot, guilds, reactions, rewind))
         background_tasks.add(task)
         task.add_done_callback(background_tasks.discard)
     elif cmd == "-stats":
