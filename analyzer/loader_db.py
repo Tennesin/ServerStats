@@ -19,9 +19,10 @@ from dataset import (
     EMOJI_DAY_COLS, EMOJI_INFO_COLS, EMOJI_USER_COLS, HEAT_COLS, HEAT_TOTAL_COLS, MEMBER_ROLE_COLS,
     PRESENCE_COLS, REACTION_COLS, REACTION_MSG_COLS, REPLY_COLS, ROLE_COLS, SERVER_COLS, STAFF_COLS,
     USER_COLS, Dataset, LoaderError, SyncInfo, STICKER_USER_COLS, STICKER_INFO_COLS, EMOJI_CAT_COLS,
-    STICKER_CAT_COLS
+    STICKER_CAT_COLS, MSG_LEN_COLS, BIG_COLS
 )
 from rules import build_identity, build_rules, build_spam_rules
+from db import LENGTH_COLS
 
 # ---------- Мелкие помощники ----------
 
@@ -62,6 +63,18 @@ def _spam_mask(df: pd.DataFrame, spam: dict) -> pd.Series:
         for d, h1, h2 in wins:
             mask |= k & (df["day"] == d.isoformat()) & (df["hour"] >= h1) & (df["hour"] < h2)
     return mask
+
+def _length_tables(cur: pd.DataFrame) -> tuple:
+    """(распределение длин, крупный контент по людям) из уже отфильтрованных сообщений периода."""
+    done = cur[cur["chars"].notna()]
+    if done.empty:
+        return _empty(MSG_LEN_COLS), _empty(BIG_COLS)
+    lengths = done.groupby(["uid", "chars"]).size().reset_index(name="n")
+    lengths["uid"] = lengths["uid"].astype(str)
+    lengths["chars"] = lengths["chars"].astype(int)
+    big = done[BIG_COLS[1:]].fillna(0).astype(int).groupby(done["uid"]).sum().reset_index()
+    big["uid"] = big["uid"].astype(str)
+    return lengths[MSG_LEN_COLS], big[BIG_COLS]
 
 def _ts_date(v) -> Optional[date]:
     return None if pd.isna(v) else datetime.fromtimestamp(int(v), TZ).date()
@@ -148,9 +161,12 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
         return (v[0] if v and v[0] else None) or names.get(ident.canon(raw)) or str(ident.canon(raw))
 
     # ---- сообщения ----
+    have_cols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+    length_sql = ", ".join(c if c in have_cols else f"NULL AS {c}" for c in LENGTH_COLS)
     msg = _q(db, "SELECT message_id, author_id, channel_id, day, hour, weekday, is_reply, "
                  "COALESCE(reply_to, 0) AS reply_to, "
-                 "reply_state, has_text FROM messages WHERE guild_id=? AND day BETWEEN ? AND ?",
+                 f"reply_state, has_text, {length_sql} "
+                 "FROM messages WHERE guild_id=? AND day BETWEEN ? AND ?",
              (gid, lo, hi))
     msg["reply_to"] = msg["reply_to"].astype("int64")
     msg = msg[~msg["channel_id"].isin(excl) & ~msg["author_id"].isin(ign)]
@@ -190,6 +206,7 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
     heat_total = (heat.groupby(["weekday", "hour"], as_index=False)["n"].sum()
                   if len(heat) else _empty(HEAT_TOTAL_COLS))
     replies = cur.groupby("uid")["is_reply"].sum()
+    msg_len, big_content = _length_tables(cur)
 
     # ---- ответы ----
     rep = cur[cur["is_reply"] == 1]
@@ -496,6 +513,7 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
         mention_pairs=mention_pairs, address_pairs=address_pairs,
         has_emoji=has_emoji, emoji_user=emoji_user, emoji_info=emoji_info, emoji_days=emoji_days,
         has_stickers=has_stickers, sticker_user=sticker_user, sticker_info=sticker_info,
+        has_length=len(msg_len) > 0, msg_len=msg_len, big_content=big_content,
         has_emoji_catalog=len(emoji_catalog) > 0, emoji_catalog=emoji_catalog,
         has_sticker_catalog=len(sticker_catalog) > 0, sticker_catalog=sticker_catalog,
         has_reactions=has_rx, reactions_full=full and has_rx, reaction_recv=r_recv, reaction_given=r_given,
@@ -684,7 +702,9 @@ def _merge(items: list, label: str, path: Path) -> Dataset:
         emoji_info=einfo, emoji_days=_sum(cat("emoji_days"), ["uid", "date"], EMOJI_DAY_COLS, "date"),
         has_stickers=any(d.has_stickers for d in items),
         sticker_user=_sum(cat("sticker_user"), ["uid", "key", "only"], STICKER_USER_COLS),
-        sticker_info=sinfo,
+        sticker_info=sinfo, has_length=any(d.has_length for d in items),
+        msg_len=_sum(cat("msg_len"), ["uid", "chars"], MSG_LEN_COLS),
+        big_content=frames("big_content", BIG_COLS).groupby("uid", as_index=False)[BIG_COLS[1:]].sum(),
         has_emoji_catalog=any(d.has_emoji_catalog for d in items),
         emoji_catalog=frames("emoji_catalog", EMOJI_CAT_COLS),
         has_sticker_catalog=any(d.has_sticker_catalog for d in items),

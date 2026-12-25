@@ -190,3 +190,20 @@ def chart_user_hours(ds, uid: str):
     ax.set_xlabel("час" + (f" ({ds.tz})" if ds.tz else ""))
     ax.set_title("Профиль активности по часам")
     return _png(fig)
+
+def chart_big_content(items):
+    """items: [(вид, количество)]. Показываются все виды, в том числе нулевые."""
+    if not items or sum(v for _label, v in items) == 0:
+        return None
+    values = [int(v) for _label, v in items]
+    fig, ax = plt.subplots(figsize=(9, 3.4))
+    ax.barh(range(len(items)), values, color=GREEN)
+    ax.set_yticks(range(len(items)))
+    ax.set_yticklabels([label for label, _v in items])
+    ax.invert_yaxis()
+    mx = max(values)
+    for i, v in enumerate(values):
+        ax.text(v + mx * 0.01, i, f"{v:,}".replace(",", " "), va="center", fontsize=9)
+    ax.set_xlim(0, mx * 1.12)
+    ax.set_title("Крупный контент по видам")
+    return _png(fig)

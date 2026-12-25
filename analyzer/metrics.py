@@ -7,6 +7,7 @@ from loader import Dataset
 
 from config import CHANNEL_GONE_MARK
 from emoji_tools import info_map, label_text, sticker_info_map, sticker_label
+from dataset import BIG_KINDS
 
 LEVELS = ["низкая", "средняя", "высокая"]
 NIGHT_HOURS = 6            # ночь: часы 0..5
@@ -1134,4 +1135,60 @@ def presence_user_metrics(ds: Dataset, um: pd.DataFrame) -> pd.DataFrame:
                 text.setdefault(r.uid, []).append(f"{r.server}: {chunk}" if multi else chunk)
         for uid, parts in text.items():
             out.at[uid, "server_roles"] = "; ".join(parts)
+    return out
+
+# ---------- Длина сообщений и крупный контент ----------
+
+LEN_SHORT = 10          # «короткое»: не больше стольких символов
+LEN_LONG = 200          # «длинное»: не меньше стольких символов
+LEN_MIN_MSGS = 20       # меньше сообщений с текстом: человек не попадает в топ по средней длине
+LEN_TOP = 10
+
+def _len_stats(part: pd.DataFrame) -> dict:
+    """Сводка по распределению длин (колонки chars, n). Сообщения без символов не входят."""
+    t = part[part["chars"] > 0]
+    if t.empty:
+        return {"text_msgs": 0, "chars_total": 0, "chars_avg": np.nan, "chars_median": np.nan,
+                "chars_max": np.nan, "short_share": np.nan, "long_share": np.nan}
+    v = np.repeat(t["chars"].to_numpy(dtype=int), t["n"].to_numpy(dtype=int))
+    return {"text_msgs": len(v), "chars_total": int(v.sum()), "chars_avg": float(v.mean()),
+            "chars_median": float(np.median(v)), "chars_max": int(v.max()),
+            "short_share": float((v <= LEN_SHORT).mean()), "long_share": float((v >= LEN_LONG).mean())}
+
+def length_user_metrics(ds: Dataset, um: pd.DataFrame) -> pd.DataFrame:
+    """Личные метрики длины и крупного контента. Нет измеренных сообщений: NaN."""
+    cols = ["len_measured", "len_coverage", "text_msgs", "chars_total", "chars_avg", "chars_median",
+            "chars_max", "short_share", "long_share", "big_total"] + [f"big_{k}" for k, _l in BIG_KINDS]
+    out = pd.DataFrame(np.nan, index=um.index, columns=cols)
+    if um.empty or not getattr(ds, "has_length", False):
+        return out
+
+    big = ds.big_content.set_index("uid")
+    for uid, part in ds.msg_len.groupby("uid"):
+        if uid not in out.index:
+            continue
+        measured = int(part["n"].sum())
+        row = _len_stats(part)
+        row["len_measured"] = measured
+        row["len_coverage"] = min(measured / um.at[uid, "messages"], 1.0)
+        for key, _label in BIG_KINDS:
+            row[f"big_{key}"] = int(big.at[uid, key]) if uid in big.index else 0
+        row["big_total"] = sum(row[f"big_{key}"] for key, _label in BIG_KINDS)
+        for name, value in row.items():
+            out.at[uid, name] = value
+    return out
+
+def length_server_metrics(ds: Dataset, um: pd.DataFrame):
+    """Метрики длины и крупного контента по набору. None: длина не измерена."""
+    if not getattr(ds, "has_length", False) or um.empty or "len_measured" not in um.columns:
+        return None
+    lengths = ds.msg_len.groupby("chars", as_index=False)["n"].sum()
+    out = _len_stats(lengths)
+    out["measured"] = int(lengths["n"].sum())
+    out["coverage"] = min(out["measured"] / ds.total_messages, 1.0) if ds.total_messages else 0.0
+    out["big"] = {key: int(ds.big_content[key].sum()) for key, _label in BIG_KINDS}
+    out["top_avg"] = (um[um["text_msgs"] >= LEN_MIN_MSGS]
+                      .sort_values(["chars_avg", "messages"], ascending=[False, False]).head(LEN_TOP))
+    out["top_big"] = (um[um["big_total"] > 0]
+                      .sort_values(["big_total", "messages"], ascending=[False, False]).head(LEN_TOP))
     return out

@@ -10,6 +10,7 @@ import numpy as np
 import charts as C
 import metrics as M
 import settings as S
+from dataset import BIG_KINDS
 
 CSS = """
 :root{--bg:#f6f7f9;--card:#fff;--ink:#1d2430;--muted:#6b7380;--line:#e3e6eb;--accent:#1F4E78;
@@ -440,6 +441,100 @@ def szp_widget_html(sk, um, linked) -> str:
         + js
     )
 
+# ---------- Длина сообщений и крупный контент ----------
+
+_LEN_NOTE = ("Эмодзи, упоминание и метка времени считаются за 1 символ, ссылка за 0. Среднее и медиана берутся "
+             "по сообщениям, где есть хотя бы 1 символ. Пересланный текст не считается. На СЗП не влияет.")
+
+def _median_text(v) -> str:
+    return num(v, 0 if _bad(v) or v % 1 == 0 else 1)
+
+def _chars_card(r) -> str:
+    label = "Символов на сообщение"
+    if _bad(r.get("len_measured", np.nan)):
+        return card(label, "—", "длина не измерена")
+    if _bad(r["chars_avg"]):
+        return card(label, "—", "нет сообщений с текстом")
+    return card(label, num(r["chars_avg"], 1),
+                f"медиана {_median_text(r['chars_median'])} · максимум {num(r['chars_max'])}")
+
+def _user_big_section(r) -> str:
+    """Личный разбор крупного контента."""
+    if _bad(r.get("len_measured", np.nan)):
+        return ""
+    total = int(r["big_total"])
+    b = [h2("Крупный контент")]
+    if total:
+        items = [(label, int(r[f"big_{key}"])) for key, label in BIG_KINDS]
+        b.append('<div class="cards">' + "".join([
+            card("Всего", num(total)),
+            card("На 100 сообщений", num(total * 100 / r["len_measured"], 1)),
+        ]) + "</div>")
+        b.append(img(C.chart_big_content(items), "Крупный контент по видам"))
+        b.append(table(["Вид", "Количество", "Доля"],
+                       [[label, n, pct(n / total)] for label, n in items], num_cols=(1, 2)))
+    else:
+        b.append("<p>Стикеров, гифок, вложений и ссылок за период не было.</p>")
+    if r["len_coverage"] < 0.999:
+        b.append(f'<p class="muted">Измерено {pct(r["len_coverage"])} сообщений периода: символы и крупный '
+                 "контент посчитаны только по ним.</p>")
+    b.append(f'<p class="muted">{_LEN_NOTE}</p>')
+    return "".join(b)
+
+def _server_length_sections(ds, um, linked) -> str:
+    ln = M.length_server_metrics(ds, um)
+    if not ln:
+        return ""
+    cover = ""
+    if ln["coverage"] < 0.999:
+        cover = (f'<div class="box warn">Длина измерена у {pct(ln["coverage"])} сообщений периода '
+                 f'({num(ln["measured"])} из {num(ds.total_messages)}). Цифры посчитаны только по ним.</div>')
+
+    b = [h2("Длина сообщений"), cover]
+    if ln["text_msgs"]:
+        b.append('<div class="cards">' + "".join([
+            card("Символов на сообщение", num(ln["chars_avg"], 1)),
+            card("Медиана", _median_text(ln["chars_median"])),
+            card("Максимум", num(ln["chars_max"])),
+            card("Всего символов", num(ln["chars_total"])),
+            card("Короткие", pct(ln["short_share"]), f"до {M.LEN_SHORT} символов включительно"),
+            card("Длинные", pct(ln["long_share"]), f"от {M.LEN_LONG} символов"),
+        ]) + "</div>")
+        top = ln["top_avg"]
+        if len(top):
+            b.append("<h3>Самые длинные сообщения в среднем</h3>")
+            b.append(f'<p class="muted">Только люди, у которых не меньше {M.LEN_MIN_MSGS} сообщений '
+                     "с текстом.</p>")
+            b.append(table(
+                ["№", "Пользователь", "Сообщений с текстом", "Среднее", "Медиана", "Максимум"],
+                [[i, _link(uid, r["name"], linked), int(r["text_msgs"]), num(r["chars_avg"], 1),
+                  _median_text(r["chars_median"]), num(r["chars_max"])]
+                 for i, (uid, r) in enumerate(top.iterrows(), start=1)],
+                num_cols=(0, 2, 3, 4, 5)))
+    else:
+        b.append("<p>Сообщений с текстом за период нет.</p>")
+    b.append(f'<p class="muted">{_LEN_NOTE}</p>')
+
+    b += [h2("Крупный контент"), cover]
+    items = [(label, ln["big"][key]) for key, label in BIG_KINDS]
+    total = sum(n for _label, n in items)
+    if total:
+        b.append('<div class="cards">' + "".join([
+            card("Всего", num(total)),
+            card("На 100 сообщений", num(total * 100 / ln["measured"], 1)),
+        ]) + "</div>")
+        b.append(img(C.chart_big_content(items), "Крупный контент по видам"))
+        b.append("<h3>Кто присылает больше всего</h3>")
+        b.append(table(
+            ["№", "Пользователь", "Всего"] + [label for _key, label in BIG_KINDS],
+            [[i, _link(uid, r["name"], linked), int(r["big_total"])]
+             + [int(r[f"big_{key}"]) for key, _label in BIG_KINDS]
+             for i, (uid, r) in enumerate(ln["top_big"].iterrows(), start=1)],
+            num_cols=tuple(i for i in range(3 + len(BIG_KINDS)) if i != 1)))
+    else:
+        b.append("<p>Крупного контента за период нет.</p>")
+    return "".join(b)
+
 # ---------- Отчёт по серверу ----------
 
 def _key_findings(ds, sm, um, sk) -> str:
@@ -541,6 +636,7 @@ def build_server_html(ds, sm, um, sk, linked, emoji_html: str = "", admin_html: 
                    [[name, int(r["users"]), pct(r["user_share"]), int(r["messages"]), pct(r["message_share"])]
                     for name, r in seg.iterrows()], num_cols=(1, 2, 3, 4)))
     b.append(img(C.chart_segments(seg), "Сегменты"))
+    b.append(_server_length_sections(ds, um, linked))
 
     # Время
     t = sm["time"]
@@ -817,16 +913,16 @@ def build_user_html(ds, uid, um, sk, days, avatar=None, emoji_html: str = "", st
 
     cards = [
         card("СЗП", num(s["szp"], 1), s["szp_level"]),
-        card("Место по сообщениям", f"{int(r['rank'])} из {len(um)}"),
         card("Сообщений", num(r["messages"]), f"{pct(r['server_share'])} от всех"),
+        _chars_card(r),
         card("Активных дней", f"{int(r['active_days'])} из {D}", pct(r["active_share"])),
         card("В активный день", num(r["avg_per_active_day"], 1), f"максимум {int(r['max_day'])}"),
         card("Серия подряд", f"{int(r['longest_streak'])} дн.", f"сейчас {int(r['current_streak'])}"),
         card("Недель активно", int(r["weeks_active"]), pct(r["weeks_share"])),
         card("Последнее сообщение", str(r["last_date"]), f"{int(r['days_since_last'])} дн. до конца окна"),
         card("Тренд", r["trend"], _trend_hint(r)),
+        card("Ответы", pct(r["reply_share"]), f"{int(r['replies'])} шт."),
     ]
-    cards.append(card("Ответы", pct(r["reply_share"]), f"{int(r['replies'])} шт."))
     b.append('<div class="cards">' + "".join(cards) + "</div>")
 
     # Компоненты СЗП
@@ -878,6 +974,7 @@ def build_user_html(ds, uid, um, sk, days, avatar=None, emoji_html: str = "", st
                          f"снимку каналов).{hint}</p>")
 
     b.append(_reply_section(ds, uid, r))
+    b.append(_user_big_section(r))
     if emoji_html:
         b.append(emoji_html)
     return page(f"{r['name']} — индивидуальный отчёт", "".join(b), toggle)

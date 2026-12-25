@@ -28,6 +28,11 @@ REACTION_COLS = ["uid", "key", "n"]
 REACTION_MSG_COLS = ["uid", "n"]
 AUDIT_USER_COLS = ["uid", "name", "action", "count", "units"]
 ADMIN_EVENT_COLS = ["date", "kind", "role", "who", "who2", "server"]
+# Длина сообщений и крупный контент
+MSG_LEN_COLS = ["uid", "chars", "n"]      # n: сколько сообщений такой длины
+BIG_KINDS = [("stickers_n", "Стикер"), ("gifs", "Гифка"), ("images", "Картинка"), ("links", "Ссылка"),
+             ("videos", "Видео"), ("files", "Файл"), ("voices", "Голосовое")]
+BIG_COLS = ["uid"] + [key for key, _label in BIG_KINDS]
 
 # Новые таблицы (источник: БД)
 AUDIT_ACTION_COLS = ["action", "count", "units"]
@@ -94,6 +99,10 @@ class Dataset:
     emoji_catalog: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=EMOJI_CAT_COLS))
     has_sticker_catalog: bool = False
     sticker_catalog: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=STICKER_CAT_COLS))
+    # Длина сообщений и крупный контент
+    has_length: bool = False         # есть хотя бы одно измеренное сообщение
+    msg_len: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=MSG_LEN_COLS))
+    big_content: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=BIG_COLS))
     # Реакции
     has_reactions: bool = False
     reactions_full: bool = False     # True — известно, кто ставил реакции

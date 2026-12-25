@@ -20,7 +20,8 @@ from loader import Dataset, LoaderError, load_db
 from metrics import (
     TREND_WINDOW, calendar_days, emoji_catalog_metrics, emoji_server_metrics, emoji_user_metrics,
     presence_user_metrics, reaction_server_metrics, reaction_user_metrics, server_metrics,
-    sticker_catalog_metrics, sticker_server_metrics, sticker_user_metrics, user_metrics
+    sticker_catalog_metrics, sticker_server_metrics, sticker_user_metrics, user_metrics,
+    length_user_metrics
 )
 from report_emoji import (
     EmojiImages, build_server_catalog_html, build_server_emoji_html,
@@ -115,6 +116,7 @@ def prepare_reports(ds: Dataset, args) -> dict:
         um = um.join(sticker_user_metrics(ds, um))
         um = um.join(reaction_user_metrics(ds, um))
         um = um.join(presence_user_metrics(ds, um))
+        um = um.join(length_user_metrics(ds, um))
     em = emoji_server_metrics(ds, um, sm)
     st = sticker_server_metrics(ds, um, sm)
     ec = emoji_catalog_metrics(ds, sm)
