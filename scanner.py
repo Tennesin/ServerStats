@@ -16,8 +16,8 @@ from config import (
     REACTION_MAX_USERS, REACTION_REFRESH_DAYS, SYNC_BATCH, TZ,
     fmt_duration, fmt_list, fmt_num, guild_start_date_by_id, log, today_local,
 )
-from db import get_db, get_meta, set_meta
-from emoji_utils import normalize_unicode, parse_emoji
+from db import LENGTH_COLS, get_db, get_meta, set_meta
+from emoji_utils import measure_text, normalize_unicode, parse_emoji
 from rules import (
     ExcludeRules, IdentityRules, NO_IDENTITY, build_identity, build_rules, build_spam_rules,
     is_spam, looks_like_id, norm_name,
@@ -860,8 +860,14 @@ class Batch:
 
 def flush_batch(db, b: Batch, channel_id: int, watermark: int):
     """Одна транзакция: все строки пачки + новый водяной знак канала."""
+    cols = ("message_id", "guild_id", "channel_id", "author_id", "ts", "day", "hour", "weekday",
+            "is_reply", "reply_to", "reply_state", "has_text", *LENGTH_COLS)
+    updates = ", ".join(f"{c}=excluded.{c}" for c in LENGTH_COLS)
     with db:
-        db.executemany("INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", b.messages)
+        # уже записанному сообщению дописываем только длину и крупный контент
+        db.executemany(
+            f"INSERT INTO messages ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
+            f"ON CONFLICT(message_id) DO UPDATE SET {updates}", b.messages)
         db.executemany("INSERT OR IGNORE INTO mentions VALUES (?,?)", b.mentions)
         db.executemany("INSERT OR IGNORE INTO emoji VALUES (?,?,?)", b.emoji)
         db.executemany(
@@ -890,6 +896,24 @@ def flush_batch(db, b: Batch, channel_id: int, watermark: int):
         db.executemany("INSERT OR IGNORE INTO reaction_users VALUES (?,?,?)", b.rx_users)
         db.execute("UPDATE channels SET last_synced_id = max(last_synced_id, ?) WHERE channel_id = ?",
                    (watermark, channel_id))
+
+def count_attachments(m: discord.Message) -> tuple:
+    """(гифок, картинок, видео, голосовых, прочих файлов) среди вложений."""
+    if getattr(m.flags, "voice", False):
+        return 0, 0, 0, len(m.attachments), 0
+    gifs = images = videos = files = 0
+    for a in m.attachments:
+        ctype = (a.content_type or "").split(";")[0].lower()
+        name = a.filename.lower()
+        if ctype == "image/gif" or name.endswith(".gif"):
+            gifs += 1
+        elif ctype.startswith("image/") or name.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".heic", ".avif")):
+            images += 1
+        elif ctype.startswith("video/") or name.endswith((".mp4", ".mov", ".webm", ".mkv", ".avi")):
+            videos += 1
+        else:
+            files += 1
+    return gifs, images, videos, 0, files
 
 async def store_message(b: Batch, m: discord.Message, ch, guild: discord.Guild, params: ScanParams,
                         state: ScanState, own_emoji_ids, own_sticker_ids=frozenset()):
@@ -981,9 +1005,15 @@ async def store_message(b: Batch, m: discord.Message, ch, guild: discord.Guild, 
         for key, (count, fetched) in merged.items():
             b.reactions.append((m.id, key, count, fetched))
 
+    # Длина и крупный контент
+    chars, links, link_gifs = measure_text(m.content)
+    gifs, images, videos, voices, files = count_attachments(m)
+    stickers_n = len({st.id for st in m.stickers})
+
     b.messages.append((m.id, guild.id, ch.id, author.id, ts, local.date().isoformat(),
                        local.hour, local.weekday(), int(m.type == discord.MessageType.reply),
-                       reply_to, reply_state, int(bool(m.content))))
+                       reply_to, reply_state, int(bool(m.content)),
+                       chars, links, gifs + link_gifs, images, videos, voices, files, stickers_n))
 
 async def sync_channel(db, guild: discord.Guild, ch, params: ScanParams, state: ScanState,
                        own_emoji_ids, own_sticker_ids=frozenset()):

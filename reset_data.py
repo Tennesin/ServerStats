@@ -4,7 +4,6 @@
   python reset_data.py marks    — только сброс «водяных знаков»: история перечитается заново поверх
                                   существующих данных (обновятся реакции; удалённые сообщения останутся)
 """
-
 import os
 import sqlite3
 import sys
@@ -41,6 +40,8 @@ def main():
     if marks_only:
         with db:
             db.execute("UPDATE channels SET last_synced_id = 0")
+            # без этого архивные ветки искались бы только с даты прошлой синхронизации
+            db.execute("DELETE FROM sync_runs")
         print("Водяные знаки сброшены. Следующий сбор перечитает всю историю поверх текущих данных.")
     else:
         with db:

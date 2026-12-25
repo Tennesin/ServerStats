@@ -1,5 +1,4 @@
 """SQLite-хранилище: схема и подключение."""
-
 import os
 import sqlite3
 import threading
@@ -245,9 +244,18 @@ CREATE TABLE IF NOT EXISTS sticker_snapshot (
 _con = None
 _con_lock = threading.Lock()
 
+# Длина и крупный контент сообщения. NULL = ещё не измерено.
+LENGTH_COLS = ("chars", "links", "gifs", "images", "videos", "voices", "files", "stickers_n")
+
+def _add_length_columns(con):
+    have = {row[1] for row in con.execute("PRAGMA table_info(messages)")}
+    for col in LENGTH_COLS:
+        if col not in have:
+            con.execute(f"ALTER TABLE messages ADD COLUMN {col} INTEGER")
+    con.commit()
+
 def get_db() -> sqlite3.Connection:
-    """Основное подключение. Используется из потока бота; создаётся один раз,
-    даже если первый вызов случился из фонового потока."""
+    """Основное подключение."""
     global _con
     if _con is not None:
         return _con
@@ -259,6 +267,7 @@ def get_db() -> sqlite3.Connection:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=NORMAL")
         con.executescript(SCHEMA)
+        _add_length_columns(con)
         row = con.execute("SELECT value FROM meta WHERE key='tz'").fetchone()
         if row is None:
             con.execute("INSERT INTO meta VALUES ('tz', ?)", (TZ_NAME,))
