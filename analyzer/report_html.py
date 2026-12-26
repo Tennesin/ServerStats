@@ -458,6 +458,48 @@ def _chars_card(r) -> str:
     return card(label, num(r["chars_avg"], 1),
                 f"медиана {_median_text(r['chars_median'])} · максимум {num(r['chars_max'])}")
 
+def _user_length_block(ds, uid, r) -> str:
+    """Подробности о длине сообщений человека. Пусто, если длина не измерена."""
+    if _bad(r.get("len_measured", np.nan)):
+        return ""
+    b = ["<h3>Длина сообщений</h3>"]
+    text_msgs = int(r["text_msgs"])
+    no_text = int(r["len_measured"]) - text_msgs
+
+    if not text_msgs:
+        b.append("<p>Сообщений с текстом за период нет.</p>")
+    else:
+        everyone = M._len_stats(ds.msg_len)          # все люди отчёта, для сравнения
+        b.append('<div class="cards">' + "".join([
+            card("Символов на сообщение", num(r["chars_avg"], 1), f"у всех: {num(everyone['chars_avg'], 1)}"),
+            card("Медиана", _median_text(r["chars_median"]),
+                 f"у всех: {_median_text(everyone['chars_median'])}"),
+            card("Самое длинное", num(r["chars_max"]), "символов"),
+            card("Всего символов", num(r["chars_total"])),
+            card("Сообщений с текстом", num(text_msgs)),
+            card("Без текста", num(no_text), "только вложения, стикеры или ссылки"),
+        ]) + "</div>")
+
+        ranges = [
+            (1, M.LEN_SHORT), (M.LEN_SHORT + 1, 50), (51, 100), (101, M.LEN_LONG - 1), (M.LEN_LONG, None),
+        ]
+        mine = ds.msg_len[ds.msg_len["uid"] == uid]
+        all_text = everyone["text_msgs"]
+        rows = []
+        for lo, hi in ranges:
+            label = f"от {lo}" if hi is None else f"{lo}–{hi}"
+            n = int(mine.loc[mine["chars"].between(lo, hi if hi is not None else float("inf")), "n"].sum())
+            total_n = int(ds.msg_len.loc[
+                ds.msg_len["chars"].between(lo, hi if hi is not None else float("inf")), "n"].sum())
+            rows.append([label, n, pct(n / text_msgs), pct(total_n / all_text)])
+        b.append(table(["Символов в сообщении", "Сообщений", "Доля", "Доля у всех"], rows,
+                       num_cols=(1, 2, 3)))
+
+    if r["len_coverage"] < 0.999:
+        b.append(f'<p class="muted">Длина измерена у {pct(r["len_coverage"])} сообщений периода.</p>')
+    b.append(f'<p class="muted">{_LEN_NOTE}</p>')
+    return "".join(b)
+
 def _user_big_section(r) -> str:
     """Личный разбор крупного контента."""
     if _bad(r.get("len_measured", np.nan)):
@@ -973,7 +1015,11 @@ def build_user_html(ds, uid, um, sk, days, avatar=None, emoji_html: str = "", st
                 b.append('<p class="muted">Каналы с пометкой «(удалён)» уже удалены из Discord (по последнему '
                          f"снимку каналов).{hint}</p>")
 
-    b.append(_reply_section(ds, uid, r))
+    talk = _reply_section(ds, uid, r)
+    length_block = _user_length_block(ds, uid, r)
+    if length_block and not talk:
+        talk = h2("Общение (ответы и теги)") + "<p>Ответов и тегов за период не найдено.</p>"
+    b.append(talk + length_block)
     b.append(_user_big_section(r))
     if emoji_html:
         b.append(emoji_html)
