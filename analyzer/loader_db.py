@@ -21,7 +21,10 @@ from dataset import (
     USER_COLS, Dataset, LoaderError, SyncInfo, STICKER_USER_COLS, STICKER_INFO_COLS, EMOJI_CAT_COLS,
     STICKER_CAT_COLS, MSG_LEN_COLS, BIG_COLS
 )
-from rules import build_identity, build_rules, build_spam_rules
+from rules import (
+    build_emoji_merge, build_identity, build_rules, build_spam_rules, build_sticker_merge,
+    merge_spam_rules,
+)
 from db import LENGTH_COLS
 
 # ---------- Мелкие помощники ----------
@@ -45,6 +48,46 @@ def _empty(cols: list, date_col: Optional[str] = None) -> pd.DataFrame:
 def _canon(s: pd.Series, ident) -> pd.Series:
     """Слияние аккаунтов: ID второго аккаунта -> ID главного."""
     return s.replace(ident.aliases) if ident.aliases else s
+
+def _remap(s: pd.Series, mapping: dict) -> pd.Series:
+    """Объединение эмодзи и стикеров: ключ дубликата -> ключ главного."""
+    return s.map(lambda k: mapping.get(k, k)) if mapping else s
+
+def _merged_info(db, table: str, cols: list, gid: int, mapping: dict) -> pd.DataFrame:
+    """Названия эмодзи или стикеров сервера с учётом объединения.
+    Название берётся у главного (даже если он встречался только на другом сервере),
+    «свой / внешний» определяется по всей группе внутри этого сервера."""
+    fields = ", ".join(c for c in cols if c != "key")
+    df = _q(db, f"SELECT guild_id, key, {fields} FROM {table}")
+    df["is_main"] = df["key"].isin(set(mapping.values()))
+    df["key"] = _remap(df["key"], mapping)
+
+    here = df[df["guild_id"] == gid]
+    if here.empty:
+        return _empty(cols)
+    external = here.groupby("key")["external"].min()
+
+    df = df[df["key"].isin(external.index)].copy()
+    df["elsewhere"] = df["guild_id"] != gid
+    df = df.sort_values(["is_main", "elsewhere", "external"], ascending=[False, True, True],
+                        kind="stable").drop_duplicates("key")
+    df["external"] = df["key"].map(external)
+    for c in ("name", "format"):
+        if c in df.columns:
+            df[c] = df[c].fillna("")
+    return df[cols].reset_index(drop=True)
+
+def _merged_catalog(df: pd.DataFrame, mapping: dict, cols: list) -> pd.DataFrame:
+    """Каталог сервера: одна строка на группу."""
+    if not mapping or df.empty:
+        return df
+    df = df.copy()
+    df["is_main"] = df["key"].isin(set(mapping.values()))
+    df["key"] = _remap(df["key"], mapping)
+    df = df.sort_values(["is_main", "present"], ascending=[False, False], kind="stable")
+    df["present"] = df.groupby(["server", "key"])["present"].transform("max")
+    df.loc[df["present"] == 1, "gone"] = None
+    return df.drop_duplicates(["server", "key"])[cols].reset_index(drop=True)
 
 def _sum(frames: list, keys: list, cols: list, date_col: Optional[str] = None) -> pd.DataFrame:
     frames = [f for f in frames if len(f)]
@@ -98,7 +141,9 @@ def _roles_map(staff: pd.DataFrame, merged: bool) -> dict:
 def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare: bool,
                 rx_opt: str, pre_notes: list, skip_deleted: bool = False) -> Dataset:
     notes, warnings = list(pre_notes), []
-    ident, rules, spam = build_identity(gid), build_rules(gid, ""), build_spam_rules(gid)
+    ident, rules = build_identity(gid), build_rules(gid, "")
+    emoji_merge, sticker_merge = build_emoji_merge(), build_sticker_merge()
+    spam = merge_spam_rules(build_spam_rules(gid), {**emoji_merge, **sticker_merge})
     ign = list(ident.ignored)
     length = (e - s).days + 1
     lo_d = s - timedelta(days=length) if compare else s
@@ -247,6 +292,8 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
                 "JOIN messages m ON m.message_id = e.message_id "
                 "WHERE m.guild_id=? AND m.day >= ? AND m.day <= ?", (gid, mid, hi))
     eq = eq[~eq["channel_id"].isin(drop) & ~eq["author_id"].isin(ign)].copy()
+    eq["key"] = _remap(eq["key"], emoji_merge)
+    eq = eq.drop_duplicates(["message_id", "key"]).copy()  # старый и новый в одном сообщении: один раз
     eq["uid"] = _canon(eq["author_id"], ident)
     sm = _spam_mask(eq, spam)
     spam_filtered += int(sm.sum())
@@ -257,16 +304,14 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
         emoji_user = eq.groupby(["uid", "key", "only"]).size().reset_index(name="n")
         emoji_user["uid"] = emoji_user["uid"].astype(str)
         emoji_user = emoji_user[EMOJI_USER_COLS]
-        od = eq[eq["only"] == 1].drop_duplicates("message_id")          # «только эмодзи»: одно сообщение один раз
+        od = eq[eq["only"] == 1].drop_duplicates("message_id")  # «только эмодзи»: одно сообщение один раз
         if od.empty:
             emoji_days = _empty(EMOJI_DAY_COLS, "date")
         else:
             emoji_days = od.groupby(["uid", "day"]).size().reset_index(name="n")
             emoji_days["uid"], emoji_days["date"] = emoji_days["uid"].astype(str), pd.to_datetime(emoji_days["day"])
             emoji_days = emoji_days[EMOJI_DAY_COLS]
-    ei = _q(db, "SELECT key, name, animated, external FROM emoji_info WHERE guild_id=?", (gid,))
-    ei["name"] = ei["name"].fillna("")
-    emoji_info = ei[EMOJI_INFO_COLS] if len(ei) else _empty(EMOJI_INFO_COLS)
+    emoji_info = _merged_info(db, "emoji_info", EMOJI_INFO_COLS, gid, emoji_merge)
     has_emoji = text_seen > 0
     if int(counts.sum()) >= 100 and text_seen == 0:
         warnings.append("Текст сообщений в базе отсутствует (проверьте Message Content Intent): "
@@ -275,10 +320,12 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
     # ---- стикеры ----
     sticker_user, sticker_info = _empty(STICKER_USER_COLS), _empty(STICKER_INFO_COLS)
     if _has_table(db, "stickers"):
-        sq = _q(db, "SELECT m.author_id, m.channel_id, m.day, m.hour, s.key, s.only FROM stickers s "
-                    "JOIN messages m ON m.message_id = s.message_id "
+        sq = _q(db, "SELECT m.message_id, m.author_id, m.channel_id, m.day, m.hour, s.key, s.only "
+                    "FROM stickers s JOIN messages m ON m.message_id = s.message_id "
                     "WHERE m.guild_id=? AND m.day >= ? AND m.day <= ?", (gid, mid, hi))
         sq = sq[~sq["channel_id"].isin(drop) & ~sq["author_id"].isin(ign)].copy()
+        sq["key"] = _remap(sq["key"], sticker_merge)
+        sq = sq.drop_duplicates(["message_id", "key"]).copy()
         sq["uid"] = _canon(sq["author_id"], ident)
         sm_st = _spam_mask(sq, spam)
         spam_filtered += int(sm_st.sum())
@@ -287,10 +334,7 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
             sticker_user = sq.groupby(["uid", "key", "only"]).size().reset_index(name="n")
             sticker_user["uid"] = sticker_user["uid"].astype(str)
             sticker_user = sticker_user[STICKER_USER_COLS]
-        si = _q(db, "SELECT key, name, format, external FROM sticker_info WHERE guild_id=?", (gid,))
-        if len(si):
-            si["name"], si["format"] = si["name"].fillna(""), si["format"].fillna("")
-            sticker_info = si[STICKER_INFO_COLS]
+        sticker_info = _merged_info(db, "sticker_info", STICKER_INFO_COLS, gid, sticker_merge)
 
     # ---- реакции ----
     has_rx = (db.execute("SELECT 1 FROM reactions r JOIN messages m ON m.message_id=r.message_id "
@@ -311,10 +355,16 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
                     "FROM reactions r JOIN messages m ON m.message_id = r.message_id "
                     "WHERE m.guild_id=? AND m.day >= ? AND m.day <= ?", (gid, mid, hi))
         rq = rq[~rq["channel_id"].isin(drop) & ~rq["author_id"].isin(ign)].copy()
+        if emoji_merge and len(rq):  # объединённые реакции сообщения складываются
+            rq["key"] = _remap(rq["key"], emoji_merge)
+            rq = rq.groupby(["message_id", "key"], as_index=False).agg(
+                author_id=("author_id", "first"), channel_id=("channel_id", "first"),
+                day=("day", "first"), hour=("hour", "first"),
+                count=("count", "sum"), fetched=("fetched", "sum"))
         rq["uid"] = _canon(rq["author_id"], ident)
         sm = _spam_mask(rq, spam)
-        spam_filtered += int(rq.loc[sm, "count"].sum())                  # реакция целиком
-        rq = rq[~sm]
+        spam_filtered += int(rq.loc[sm, "count"].sum())  # реакция целиком
+        rq = rq[~sm].copy()
         rq["rest"] = (rq["count"] - (rq["fetched"] if full else 0)).clip(lower=0)
         recv_parts, msg_ids = [], set()
         rest = rq[rq["rest"] > 0]
@@ -327,6 +377,8 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
             uq = _q(db, "SELECT ru.message_id, ru.key, ru.user_id FROM reaction_users ru "
                         "JOIN messages m ON m.message_id = ru.message_id "
                         "WHERE m.guild_id=? AND m.day >= ? AND m.day <= ?", (gid, mid, hi))
+            uq["key"] = _remap(uq["key"], emoji_merge)
+            uq = uq.drop_duplicates(["message_id", "key", "user_id"])
             u = uq.merge(rq[["message_id", "key", "uid"]], on=["message_id", "key"], how="inner")
             u = u[~u["user_id"].isin(ign)].copy()
             u["giver"] = _canon(u["user_id"], ident)
@@ -468,6 +520,8 @@ def _load_guild(db, path: Path, gid: int, title: str, s: date, e: date, compare:
                             (gid,)).itertuples()]
         if rows:
             sticker_catalog = pd.DataFrame(rows, columns=STICKER_CAT_COLS)
+    emoji_catalog = _merged_catalog(emoji_catalog, emoji_merge, EMOJI_CAT_COLS)
+    sticker_catalog = _merged_catalog(sticker_catalog, sticker_merge, STICKER_CAT_COLS)
     if _meta(db, f"expressions_snapshot_ts:{gid}") is None:
         warnings.append("Снимок эмодзи и стикеров сервера ещё не сохранён в базе: список эмодзи сервера "
                         "недоступен. Выполните -sync.")

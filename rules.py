@@ -1,6 +1,5 @@
 """Правила отбора данных: исключённые чаты, игнор и слияние аккаунтов, антиспам-окна эмодзи.
 Модуль не зависит от Discord, поэтому его используют и бот, и анализатор."""
-
 import json
 import os
 import re
@@ -8,8 +7,11 @@ from collections import defaultdict
 from datetime import date, datetime
 from typing import Optional
 
-from config import EXCLUDE_FILE, IGNORED_CHATS, IGNORE_USERS, MERGE_USERS, SPAM_FILTER, log, parse_date
-from emoji_utils import normalize_unicode
+from config import (
+    EXCLUDE_FILE, IGNORED_CHATS, IGNORE_USERS, MERGE_EMOJI, MERGE_STICKERS, MERGE_USERS,
+    SPAM_FILTER, log, parse_date,
+)
+from emoji_utils import CUSTOM_RE, normalize_unicode
 
 # ---------- Правила исключения чатов ----------
 
@@ -186,3 +188,64 @@ def is_spam_dh(rules: dict, key: str, day: date, hour: int) -> bool:
         if day == d and h1 <= hour < h2:
             return True
     return False
+
+# ---------- Объединение эмодзи и стикеров ----------
+
+def _content_key(item, sticker: bool) -> str:
+    """Значение из настроек -> ключ, как в базе: "c:<id>", "u:<символ>" или "s:<id>"."""
+    text = str(item).strip()
+    if sticker:
+        if text.lower().startswith("s:"):
+            text = text[2:]
+        if not looks_like_id(text):
+            raise ValueError(f"«{item}» не похоже на ID стикера")
+        return f"s:{int(text)}"
+
+    tag = CUSTOM_RE.fullmatch(text)
+    if tag:
+        return f"c:{int(tag.group(3))}"
+    if text.isdigit():
+        if not looks_like_id(text):
+            raise ValueError(f"«{item}» не похоже на ID эмодзи")
+        return f"c:{int(text)}"
+    symbol = normalize_unicode(text)
+    if not symbol or symbol.isascii():
+        raise ValueError(f"«{item}» не похоже на эмодзи")
+    return "u:" + symbol
+
+def _build_merge(groups, sticker: bool, title: str) -> dict:
+    """{ключ дубликата: ключ главного}. Пересекающиеся группы склеиваются в одну."""
+    parent: dict = {}
+
+    def find(x: str) -> str:
+        while parent.get(x, x) != x:
+            x = parent[x]
+        return x
+
+    for group in groups:
+        try:
+            if not isinstance(group, (tuple, list)) or len(group) < 2:
+                raise ValueError("группа должна быть в скобках и содержать минимум два значения")
+            keys = [_content_key(item, sticker) for item in group]
+        except ValueError as e:
+            log.warning("%s: группа %r пропущена (%s)", title, group, e)
+            continue
+        for other in keys[1:]:
+            main, dup = find(keys[0]), find(other)
+            if main != dup:
+                parent[dup] = main
+
+    return {x: find(x) for x in parent}
+
+def build_emoji_merge() -> dict:
+    return _build_merge(MERGE_EMOJI, False, "MERGE_EMOJI")
+
+def build_sticker_merge() -> dict:
+    return _build_merge(MERGE_STICKERS, True, "MERGE_STICKERS")
+
+def merge_spam_rules(spam: dict, mapping: dict) -> dict:
+    """Антиспам-окно, заданное для любого участника группы, действует на всю группу."""
+    out: dict = defaultdict(list)
+    for key, windows in spam.items():
+        out[mapping.get(key, key)].extend(windows)
+    return dict(out)
